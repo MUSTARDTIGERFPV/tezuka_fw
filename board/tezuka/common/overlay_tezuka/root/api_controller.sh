@@ -101,13 +101,12 @@ refclk_read () {
 }
 
 # auto | external | internal, from the u-boot environment (see S22refclk)
+# Reads the FWENV cache (see refresh_fwenv); the mode is left in REPLY.
 refclk_mode () {
-  local a s
-  a=$(fw_printenv -n refclk_auto 2>/dev/null | tr -cd '[a-zA-Z0-9]')
-  s=$(fw_printenv -n refclk_source 2>/dev/null | tr -cd '[a-zA-Z0-9]')
+  local a=${FWENV[refclk_auto]//[^a-zA-Z0-9]/} s=${FWENV[refclk_source]//[^a-zA-Z0-9]/}
   case "$a" in
-    off|no|0) if [ "$s" = external ]; then echo external; else echo internal; fi ;;
-    *) echo auto ;;
+    off|no|0) if [ "$s" = external ]; then REPLY=external; else REPLY=internal; fi ;;
+    *) REPLY=auto ;;
   esac
 }
 
@@ -295,6 +294,25 @@ load_fwenv () {
   done < <(fw_printenv 2>/dev/null)
 }
 
+# Every fw_printenv reads the environment from QSPI flash, so the 2 s loop
+# does not call it each cycle: FWENV is reloaded only when
+#  - env_dirty was called, i.e. this script has just written the environment
+#    (fw_setenv in a cmd/ handler; those run in subshells, so the marker is a
+#    file, set after the write has finished), or
+#  - FWENV_TTL seconds have passed, which bounds how stale a value written by
+#    anything else (ssh, update.sh, S22refclk, the web UI) can be.
+FWENV_TTL=60
+FWENV_DIRTY=/tmp/api_controller.env_dirty
+FWENV_AT=-1
+env_dirty () { : > "$FWENV_DIRTY"; }
+refresh_fwenv () {
+  if [ "$FWENV_AT" -lt 0 ] || [ -e "$FWENV_DIRTY" ] || [ $(( SECONDS - FWENV_AT )) -ge "$FWENV_TTL" ]; then
+    rm -f "$FWENV_DIRTY"
+    load_fwenv
+    FWENV_AT=$SECONDS
+  fi
+}
+
 # prefix_to_mask without the subshell: the mask in REPLY
 prefix_to_mask_v () {
   local p=$1 i octet m="" b
@@ -359,7 +377,7 @@ publish_vpn_status () {
 dump_data () {
   # Everything below runs every 2 s, so it avoids forking: files are read
   # with rd (bash builtins, no $(...) subshell), the u-boot environment is
-  # read with one fw_printenv per cycle, and the AD9361/DMA status registers
+  # served from the FWENV cache (refresh_fwenv), and the AD9361/DMA status registers
   # go through debugfs directly instead of iio_attr. The published topics and
   # values are the same as before.
   local K
@@ -368,7 +386,7 @@ dump_data () {
 
   rd "${folder}xo_correction"; publish "system/xo_correction" "$REPLY"
 
-  load_fwenv
+  refresh_fwenv
   [ -n "${FWENV[overclock_profile]}" ] && publish "system/overclock" "${FWENV[overclock_profile]}"
 
   rd /etc/serial; publish "main/serial" "$REPLY"
@@ -435,7 +453,7 @@ dump_data () {
   elif [ "$REFCLK_HW" = adf4001 ] && refclk_read; then
     # ADF4001 boards: everything comes from the FPGA controller
     publish "system/clkref/hw"         "adf4001"
-    publish "system/clkref/mode"       "$(refclk_mode)"
+    refclk_mode; publish "system/clkref/mode" "$REPLY"
     publish "system/clkref/present"    "$REF_PRESENT"
     publish "system/clkref/lock"       "$REF_LOCK"
     publish "system/clkref/cp"         "$REF_CP"
@@ -1057,6 +1075,7 @@ parse_cmd () {
         *) return ;;
       esac
       /etc/init.d/S22refclk set "$val" >/dev/null 2>&1
+      env_dirty
       publish_force "system/clkref/mode" "$val"
     ;;
     system/reboot)
@@ -1079,7 +1098,7 @@ parse_cmd () {
     ;;
     system/overclock)
       [[ "$val" =~ ^[a-zA-Z0-9_.+-]+$ ]] || return
-      ( fw_setenv overclock_profile "$val" 2>/dev/null
+      ( fw_setenv overclock_profile "$val" 2>/dev/null; env_dirty
         /usr/bin/mosquitto_pub -r -i "tezuka_oc" -t "state/system/overclock" -m "$val" ) &
     ;;
     vpn/enabled)
@@ -1088,10 +1107,10 @@ parse_cmd () {
           publish_force "vpn/enabled" "off"
           return
         fi
-        fw_setenv wireguard_enabled "1" 2>/dev/null &
+        { fw_setenv wireguard_enabled "1" 2>/dev/null; env_dirty; } &
         /etc/init.d/S51wireguard start
       else
-        fw_setenv wireguard_enabled "0" 2>/dev/null &
+        { fw_setenv wireguard_enabled "0" 2>/dev/null; env_dirty; } &
         /etc/init.d/S51wireguard stop
       fi
       publish_force "vpn/enabled" "$val"
@@ -1122,10 +1141,10 @@ parse_cmd () {
     ;;
     classifier/enabled)
       if [ "$val" = "on" ]; then
-        fw_setenv classifier_enabled "1" 2>/dev/null &
+        { fw_setenv classifier_enabled "1" 2>/dev/null; env_dirty; } &
         /etc/init.d/S61classifier start
       else
-        fw_setenv classifier_enabled "0" 2>/dev/null &
+        { fw_setenv classifier_enabled "0" 2>/dev/null; env_dirty; } &
         /etc/init.d/S61classifier stop
       fi
       publish_force "classifier/enabled" "$val"
@@ -1167,19 +1186,19 @@ parse_cmd () {
     ;;
     operator/name)
       [[ "$val" =~ ^[a-zA-Z0-9\ ._-]*$ ]] || return
-      fw_setenv operator_name "$val" 2>/dev/null &
+      { fw_setenv operator_name "$val" 2>/dev/null; env_dirty; } &
       publish_force "operator/name" "$val"
     ;;
     operator/callsign)
       # No "/" — it's a topic-level separator and this gets embedded in
       # pluto/<callsign>/... topics.
       [[ "$val" =~ ^[a-zA-Z0-9_-]*$ ]] || return
-      fw_setenv call "$val" 2>/dev/null &
+      { fw_setenv call "$val" 2>/dev/null; env_dirty; } &
       publish_force "operator/callsign" "$val"
     ;;
     operator/locator)
       [[ "$val" =~ ^[a-zA-Z0-9]*$ ]] || return
-      fw_setenv locator "$val" 2>/dev/null &
+      { fw_setenv locator "$val" 2>/dev/null; env_dirty; } &
       publish_force "operator/locator" "$val"
     ;;
     gpio/*)
@@ -1237,7 +1256,7 @@ parse_cmd () {
     system/setenv/*)
       local param="${cmd#system/setenv/}"
       [[ "$param" =~ ^[a-zA-Z0-9_]+$ ]] || return
-      ( fw_setenv "$param" "$val" 2>/dev/null
+      ( fw_setenv "$param" "$val" 2>/dev/null; env_dirty
         result=$(fw_printenv "$param" 2>/dev/null)
         /usr/bin/mosquitto_pub -r -i "tezuka_env" \
           -t "state/system/env/$param" -m "${result#*=}" ) &
