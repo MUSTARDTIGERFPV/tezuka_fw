@@ -1,0 +1,25 @@
+#!/bin/sh
+# plmgrd: PL image manager. Off by default. Enable with
+#   fw_setenv plmgrd_enabled 1
+# Runs before the PL users (maia-httpd S60, pluto_stream S96) so they can take leases, after piiod (S24).
+# Extra arguments (e.g. "-p 0" to drop the TCP listener) go in plmgrd_args.
+ENABLED=$(fw_printenv -n plmgrd_enabled 2> /dev/null | tr -cd '0-9')
+ARGS=$(fw_printenv -n plmgrd_args 2> /dev/null | tr -cd 'a-zA-Z0-9 ,./_-')
+
+start() {
+	[ "$ENABLED" = "1" ] || exit 0
+	printf "Starting plmgrd: "
+	start-stop-daemon -S -b -q -m -p /var/run/plmgrd.pid -x /usr/sbin/plmgrd -- $ARGS
+	[ $? = 0 ] && echo "OK" || echo "FAIL"
+}
+stop() {
+	printf "Stopping plmgrd: "
+	start-stop-daemon -K -q -p /var/run/plmgrd.pid
+	echo "OK"
+}
+case "$1" in
+	start) start ;;
+	stop) stop ;;
+	restart|reload) stop; start ;;
+	*) echo "Usage: $0 {start|stop|restart}"; exit 1 ;;
+esac

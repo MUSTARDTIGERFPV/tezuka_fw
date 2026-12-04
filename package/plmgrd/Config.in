@@ -1,0 +1,9 @@
+config BR2_PACKAGE_PLMGRD
+	bool "plmgrd"
+	help
+	  PL (FPGA) image manager. Programs ask it for a PL module by
+	  name and hold a lease while they use it; it loads the library
+	  image (/boot/plmods) that has the module through fpga_manager.
+	  plctl is the client and the `run` wrapper for programs that do
+	  not speak the protocol. Off unless plmgrd_enabled=1 in the
+	  u-boot env.
