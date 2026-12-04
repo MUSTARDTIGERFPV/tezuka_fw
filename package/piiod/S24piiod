@@ -1,12 +1,15 @@
 #!/bin/sh
 # piiod serves the libiio 0.x network protocol on 30431 and fast IQ streams on
-# 30433, in place of iiod's network side. Off by default. Enable with
-#   fw_setenv iiod_impl piiod
-# and reboot: S23udc then starts stock iiod for USB only, on 30430 and without
-# DNS-SD, and this script advertises _iio._tcp on 30431 for piiod.
+# 30433, in place of iiod's network side. On by default: S23udc starts stock
+# iiod for USB only, on 30430 and without DNS-SD, and this script advertises
+# _iio._tcp on 30431 for piiod. Back to stock iiod with
+#   fw_setenv iiod_impl stock
+# and a reboot. Differences from stock: one client per device buffer (a second
+# client opening the same device gets -EBUSY), and USB and network clients
+# cannot stream the same device at once.
 # https://github.com/MUSTARDTIGERFPV/pluto-iiod
 
-IIOD_IMPL=$(fw_printenv -n iiod_impl 2> /dev/null || echo stock | tr -cd '[a-z]')
+IIOD_IMPL=$(fw_printenv -n iiod_impl 2> /dev/null || echo piiod | tr -cd '[a-z]')
 SERVICE=/etc/avahi/services/piiod.service
 
 start() {

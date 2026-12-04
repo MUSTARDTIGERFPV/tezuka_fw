@@ -6,9 +6,9 @@
 CONFIGFS=/sys/kernel/config/usb_gadget
 GADGET=$CONFIGFS/composite_gadget
 IIOD_OPTS="-D -n $ENDPOINTS -F /dev/iio_ffs"
-# iiod_impl=piiod: piiod (S24piiod) takes the network on 30431, stock iiod keeps
-# USB on 30430 and stays off DNS-SD so clients find piiod
-IIOD_IMPL=$(fw_printenv -n iiod_impl 2> /dev/null || echo stock | tr -cd '[a-z]')
+# piiod (S24piiod) takes the network on 30431 when installed, and stock iiod keeps
+# USB on 30430, off DNS-SD so clients find piiod. iiod_impl=stock opts out.
+IIOD_IMPL=$(fw_printenv -n iiod_impl 2> /dev/null || echo piiod | tr -cd '[a-z]')
 IIOD_ENV=""
 if [ "$IIOD_IMPL" = "piiod" ] && [ -x /usr/sbin/piiod ]; then
 	IIOD_OPTS="$IIOD_OPTS -p 30430"

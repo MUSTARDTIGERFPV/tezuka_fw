@@ -5,7 +5,7 @@ config BR2_PACKAGE_PIIOD
 	select BR2_PACKAGE_LIBIIO
 	help
 	  iiod (libiio 0.x protocol) replacement for the network side,
-	  plus a fast IQ streaming mode. Off unless the u-boot env has
-	  iiod_impl=piiod.
+	  plus a fast IQ streaming mode. Takes over the network port
+	  by default; iiod_impl=stock in the u-boot env opts out.
 
 	  https://github.com/MUSTARDTIGERFPV/pluto-iiod
