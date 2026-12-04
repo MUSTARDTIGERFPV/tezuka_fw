@@ -1,0 +1,11 @@
+config BR2_PACKAGE_PIIOD
+	bool "piiod"
+	depends on BR2_PACKAGE_HOST_RUSTC_TARGET_ARCH_SUPPORTS
+	select BR2_PACKAGE_HOST_RUSTC
+	select BR2_PACKAGE_LIBIIO
+	help
+	  iiod (libiio 0.x protocol) replacement for the network side,
+	  plus a fast IQ streaming mode. Takes over the network port
+	  by default; iiod_impl=stock in the u-boot env opts out.
+
+	  https://github.com/MUSTARDTIGERFPV/pluto-iiod

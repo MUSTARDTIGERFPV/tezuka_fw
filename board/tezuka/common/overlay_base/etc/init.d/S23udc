@@ -6,6 +6,14 @@
 CONFIGFS=/sys/kernel/config/usb_gadget
 GADGET=$CONFIGFS/composite_gadget
 IIOD_OPTS="-D -n $ENDPOINTS -F /dev/iio_ffs"
+# piiod (S24piiod) takes the network on 30431 when installed, and stock iiod keeps
+# USB on 30430, off DNS-SD so clients find piiod. iiod_impl=stock opts out.
+IIOD_IMPL=$(fw_printenv -n iiod_impl 2> /dev/null || echo piiod | tr -cd '[a-z]')
+IIOD_ENV=""
+if [ "$IIOD_IMPL" = "piiod" ] && [ -x /usr/sbin/piiod ]; then
+	IIOD_OPTS="$IIOD_OPTS -p 30430"
+	IIOD_ENV="DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent"
+fi
 UDC_HANDLE_SUSPEND=$(fw_printenv -n udc_handle_suspend 2> /dev/null || echo 0 | tr -cd '[a-zA-Z0-9]._-')
 USB_ETH_MODE=$(fw_printenv -n usb_ethernet_mode 2> /dev/null || echo rndis | tr -cd '[a-zA-Z0-9]._-')
 AUDIO_MODE=$(fw_printenv -n audio_mode 2> /dev/null || echo off | tr -cd '[a-zA-Z0-9]._-')
@@ -173,10 +181,10 @@ if [ "$AUDIO_MODE" = "on" ]
 	elif [ "$NB_CORE" = "2" ]
 	then
 		# shellcheck disable=SC2086
-		start-stop-daemon -S -b -q -m -p /var/run/iiod.pid -x /usr/bin/chrt -- -r 99 /usr/bin/taskset -c 1 /usr/sbin/iiod $IIOD_OPTS
+		env $IIOD_ENV start-stop-daemon -S -b -q -m -p /var/run/iiod.pid -x /usr/bin/chrt -- -r 99 /usr/bin/taskset -c 1 /usr/sbin/iiod $IIOD_OPTS
 	else
 		# shellcheck disable=SC2086
-		start-stop-daemon -S -b -q -m -p /var/run/iiod.pid -x  /usr/sbin/iiod  -- $IIOD_OPTS
+		env $IIOD_ENV start-stop-daemon -S -b -q -m -p /var/run/iiod.pid -x  /usr/sbin/iiod  -- $IIOD_OPTS
 	fi
 	sleep 0.2
 
