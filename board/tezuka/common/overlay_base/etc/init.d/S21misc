@@ -27,7 +27,7 @@ case "$1" in
 		xo_correction
 		MAX_BS=$(fw_printenv -n iio_max_block_size 2> /dev/null || echo 67108864)
 		echo "${MAX_BS}" > /sys/module/industrialio_buffer_dma/parameters/max_block_size
-		# Kernel patch 0008: back iiod's mmap blocks with cacheable memory
+		# Kernel patch 0010: back iiod's mmap blocks with cacheable memory
 		# instead of dma_alloc_coherent memory. DEFAULT OFF, because it was
 		# measured as a ~25% throughput REGRESSION on plutoskyr2 (44-48 MiB/s
 		# with it on vs 58-61 MiB/s off, cs8 over GbE). The board is CPU-bound

@@ -186,7 +186,7 @@ Built with the container fixes, flashed to the SD card, booted as
 `tezuka-v0.3.21-6-gac55`. Same 10GbE client, cs8, `iio_readdev` over the
 network. Everything below is measured, not estimated.
 
-### Kernel patch 0008 is a regression: 25% slower
+### Kernel patch 0010 is a regression: 25% slower
 
 | `cached_mmap` | 30.72 Msps | 40 Msps | 50 Msps | 61.44 Msps |
 |---|---|---|---|---|
@@ -281,7 +281,7 @@ roughly 27% short.
 |---|---|
 | 950 MHz overclock | 60 to 74 MiB/s ceiling, 40 Msps clean |
 | 1100 MHz overclock | unusable on this unit |
-| kernel patch 0008 | -25%, now default off |
+| kernel patch 0010 | -25%, now default off |
 | `tcp_profile=lan` | no effect |
 | jumbo frames | untestable until the switch passes it |
 
@@ -292,7 +292,7 @@ credible path to 50 Msps, and jumbo is the untested half.
 
 | change | verdict |
 |---|---|
-| kernel patch 0008, cacheable mmap blocks | measured 25% REGRESSION, now defaults off. Keep only as an experiment, or drop |
+| kernel patch 0010, cacheable mmap blocks | measured 25% REGRESSION, now defaults off. Keep only as an experiment, or drop |
 | `tcp_profile=lan` | measured, no effect |
 | IRQ pinning | no measurable effect; both cores are saturated regardless |
 | patch 0009, jumbo capability | works on the board; blocked by the switch, so still unevaluated |
@@ -303,7 +303,7 @@ of these.
 
 ### What this means for the changes below
 
-- **Kernel patch 0008 (cacheable mmap blocks) does not fix this.** It
+- **Kernel patch 0010 (cacheable mmap blocks) does not fix this.** It
   optimizes a path with plenty of headroom. It is still a real reduction
   in CPU per byte and is harmless behind its default-off module
   parameter, but shipping it as "the fix" would be wrong, and it should
@@ -381,7 +381,7 @@ Corroborating evidence already in this tree:
 
 ### 1. Kernel: cacheable backing for iiod's mmap blocks
 
-File: `board/tezuka/common/patches/linux/01e1dcc848ad2b63ec32384c3846f686fae6652c/0008-iio-buffer-dma-cacheable-legacy-mmap-blocks.patch`
+File: `board/tezuka/common/patches/linux/adi-6.12.y/0010-iio-buffer-dma-cacheable-legacy-mmap-blocks.patch`
 
 Adds module parameter `industrialio_buffer_dma.cached_mmap` (kernel
 default 0). When set, blocks allocated through the legacy mmap ABI
@@ -534,7 +534,7 @@ rx_dma: dma@7c400000 {
 
 With `dma-coherent` the arch DMA ops return cacheable memory from
 `dma_alloc_coherent()` on their own and all `dma_sync_*` calls become
-no-ops, so kernel patch 0008 is harmless but no longer necessary. Do
+no-ops, so kernel patch 0010 is harmless but no longer necessary. Do
 **not** add `dma-coherent` while the DMA is still on HP2: the CPU would
 read stale cache lines.
 
@@ -548,7 +548,7 @@ Once blocks are cacheable pages, the GEM can DMA straight out of them
 and the CPU never touches sample bytes. Requirements:
 
 1. The mapping must be `get_user_pages()`-able. Replace
-   `remap_pfn_range()` in patch 0008 with a `vm_insert_page()` loop.
+   `remap_pfn_range()` in patch 0010 with a `vm_insert_page()` loop.
    That requires every page to be individually refcounted: pages from
    CMA (`alloc_contig_range` -> `split_page`) are, pages from the buddy
    fallback (`alloc_pages(order)`, non-compound) are not. Either force
