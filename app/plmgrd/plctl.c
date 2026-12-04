@@ -3,7 +3,7 @@
  * plctl - client for plmgrd.
  *
  *   plctl [-s SOCK | -H HOST[:PORT]] status | list
- *   plctl ... load IMAGE [-f]                 put an image in place, hold nothing (-f: past non-revocable holders)
+ *   plctl ... load IMAGE|MODULE [-f]          put an image (or a module, in its shell's slot) in place, hold nothing
  *   plctl ... stock [-f]                      load stock
  *   plctl ... hold MODULE [-r] [-w]           hold a lease until interrupted or revoked
  *   plctl ... run -m MODULE [-r] [-w] [-1] [-n NAME] -- CMD [ARGS...]
