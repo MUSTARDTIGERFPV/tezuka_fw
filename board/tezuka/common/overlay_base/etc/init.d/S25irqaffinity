@@ -3,9 +3,22 @@
 #
 # By default the Zynq GIC delivers every shared interrupt to CPU0, while
 # S23udc pins iiod to CPU1. Keep the network stack's interrupt work (GEM
-# TX completion, ACK RX via NAPI) on CPU0 so it does not compete with iiod,
-# and put the ADC/DAC DMA completion on CPU1 so the block-done wakeup of
-# iiod is core-local instead of an IPI.
+# TX completion, ACK RX via NAPI) on CPU0 so it does not compete with iiod.
+#
+# The ADC/DAC DMA completion stays on CPU0 too, NOT on iiod's CPU1, even
+# though that costs an IPI per block. iiod runs SCHED_RR 99 on CPU1 and
+# sysctl.conf sets kernel.sched_rt_runtime_us=-1 (no RT throttling). Under
+# load the axi_dmac completion tasklet gets deferred to ksoftirqd/1, which a
+# CPU-bound RT thread on CPU1 never lets run: blocks are never marked done,
+# the RX DMA runs dry, and refill returns -ETIMEDOUT for good instead of
+# overflowing and carrying on. Measured on plutoskyr2 at 23.04 Msps:
+#   RT 99 consumer on CPU1 burning 3 ms/block, DMA IRQs on CPU1:
+#     16 blocks/s, refill -110 (stalled)
+#   same, DMA IRQs on CPU0: 330 blocks/s, 0 errors (keeps up as far as it can)
+#   fhd-style RT streamer, 16k-sample blocks, overloaded: 0 MB/s (DMA dead)
+#     with DMA IRQs on CPU1, 77.7 MB/s (overflows, keeps running) on CPU0
+# iiod throughput at normal loads is unchanged (RX 61 MB/s, TX 61 MB/s,
+# RX+TX 2x31 MB/s, 64k-sample buffers).
 #
 # Disable with: fw_setenv irq_affinity off
 # See doc/gbe_streaming_throughput.md.
@@ -31,9 +44,10 @@ case "$1" in
 	echo "IRQ affinity for streaming:"
 	# Gigabit Ethernet (macb registers its IRQ under the netdev name)
 	pin_irq "eth0" 1
-	# ADI axi_dmac instances: RX at 7c400000, TX at 7c420000 in every board DTS
-	pin_irq "7c400000" 2
-	pin_irq "7c420000" 2
+	# ADI axi_dmac instances: RX at 7c400000, TX at 7c420000 in every board DTS.
+	# CPU0, away from iiod's RT thread on CPU1 (see the header).
+	pin_irq "7c400000" 1
+	pin_irq "7c420000" 1
 	;;
   stop)
 	;;
