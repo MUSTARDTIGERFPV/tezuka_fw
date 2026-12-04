@@ -31,7 +31,7 @@ STATIC_FPGA=$(grep '^fpga '       /opt/VERSIONS 2>/dev/null | cut -d' ' -f2)
 HAVE_GPSPIPE=0; command -v gpspipe >/dev/null 2>&1 && HAVE_GPSPIPE=1
 
 # debugfs folders of the ADC and DDS cores (their direct_reg_access holds the
-# underflow/overflow status read in dump_data)
+# underflow/overflow status read in the sampler)
 adc_debug_folder=""; [ "$adc_folder" != "/" ] && adc_debug_folder="/sys/kernel/debug/iio/$(basename "${adc_folder%/}")/"
 dds_debug_folder=""; [ "$dds_folder" != "/" ] && dds_debug_folder="/sys/kernel/debug/iio/$(basename "${dds_folder%/}")/"
 
@@ -43,7 +43,7 @@ XO_BASE=${XO_BASE:-40000000}
 # (currently libre). Detected once from the live devicetree, base address
 # taken from the node name itself (vcxoctrl@<hex base>), rather than
 # assumed — boards without this node/status=okay just get VCXO_BASE="" and
-# fall back to the old refclk_source-only reporting in dump_data().
+# fall back to the old refclk_source-only reporting in dump_clkref().
 VCXO_BASE=""
 for _vn in /sys/firmware/devicetree/base/amba_pl@0/vcxoctrl@*; do
   [ -e "$_vn" ] || continue
@@ -58,7 +58,7 @@ unset _vn _vst
 # ADF4001 reference control (PlutoSky R2 and boards built the same way).
 # The board overlay describes the EMIO lines in /etc/refclk.conf; without
 # that file, or without the libgpiod tools, this block stays inert and
-# dump_data() falls back to the refclk_source-only reporting.
+# dump_clkref() falls back to the refclk_source-only reporting.
 REFCLK_HW=""
 REFCLK_CHIP=""
 if [ -r /etc/refclk.conf ]; then
@@ -71,43 +71,13 @@ else
   REFCLK_HW=""
 fi
 
-# Reads every reference line in one gpioget call and sets REF_PRESENT REF_CP
-# REF_LOCK REF_STATE REF_COUNT. Returns 1 when the lines cannot be read.
-refclk_read () {
-  local base=${REFCLK_EMIO_BASE:-54} offs i vals w b
-  offs="$(( base + ${REFCLK_I_PRESENT:-33} )) $(( base + ${REFCLK_I_CP:-35} )) $(( base + ${REFCLK_I_LOCK:-52} )) $(( base + ${REFCLK_I_STATE:-53} )) $(( base + ${REFCLK_I_STATE:-53} + 1 ))"
-  i=0
-  while [ $i -lt 16 ]; do
-    offs="$offs $(( base + ${REFCLK_I_COUNT:-36} + i ))"
-    i=$((i + 1))
-  done
-  vals=$(gpioget "$REFCLK_CHIP" $offs 2>/dev/null) || return 1
-  set -- $vals
-  [ $# -eq 21 ] || return 1
-  REF_PRESENT=$1; REF_CP=$2; REF_LOCK=$3
-  case "$4$5" in
-    00) REF_STATE=absent ;;
-    10) REF_STATE=acquire ;;
-    01) REF_STATE=locked ;;
-    11) REF_STATE=recheck ;;
-    *)  REF_STATE=unknown ;;
-  esac
-  shift 5
-  REF_COUNT=0; w=1
-  for b in "$@"; do
-    REF_COUNT=$(( REF_COUNT + b * w )); w=$(( w * 2 ))
-  done
-  return 0
-}
-
 # auto | external | internal, from the u-boot environment (see S22refclk)
+# Reads the FWENV cache (see refresh_fwenv); the mode is left in REPLY.
 refclk_mode () {
-  local a s
-  a=$(fw_printenv -n refclk_auto 2>/dev/null | tr -cd '[a-zA-Z0-9]')
-  s=$(fw_printenv -n refclk_source 2>/dev/null | tr -cd '[a-zA-Z0-9]')
+  local a=${FWENV[refclk_auto]//[^a-zA-Z0-9]/} s=${FWENV[refclk_source]//[^a-zA-Z0-9]/}
   case "$a" in
-    off|no|0) if [ "$s" = external ]; then echo external; else echo internal; fi ;;
-    *) echo auto ;;
+    off|no|0) if [ "$s" = external ]; then REPLY=external; else REPLY=internal; fi ;;
+    *) REPLY=auto ;;
   esac
 }
 
@@ -219,6 +189,7 @@ fi
 cleanup () {
   exec 4>&- 2>/dev/null
   [ -n "$SERIAL_FD" ] && exec 5>&- 2>/dev/null
+  exec 7>&- 2>/dev/null
   kill "$MQTT_PID" 2>/dev/null
   rm -f "$MQTT_FIFO"
 }
@@ -236,10 +207,13 @@ serial_publish () {
   [ -n "$SERIAL_FD" ] && echo "${1} ${2}" >&5
 }
 
+# Only sends when the value differs from what was last sent (the broker keeps
+# topics retained). publish_force always sends. CACHE is also what the periodic
+# re-send in the main loop walks.
 publish () {
   local key="$1" val="$2"
-  mqtt_publish "$key" "$val"
-  if [ "${CACHE[$key]}" != "$val" ]; then
+  if [ "${CACHE[$key]-$'\001unset'}" != "$val" ]; then
+    mqtt_publish "$key" "$val"
     CACHE[$key]="$val"
     serial_publish "$key" "$val"
   fi
@@ -275,24 +249,39 @@ rd () {
   if [ -r "$1" ]; then rd_raw "$1"; else REPLY='n/a'; fi
 }
 
-# A register through an IIO device's debugfs direct_reg_access, as
-# "iio_attr -D <dev> direct_reg_access <addr>" does: write the address, read
-# the value back. REPLY is empty when the device has no debugfs entry.
-reg_read () {
-  REPLY=""
-  [ -n "$1" ] && [ -w "${1}direct_reg_access" ] || return 1
-  echo "$2" > "${1}direct_reg_access" 2>/dev/null || return 1
-  rd_raw "${1}direct_reg_access"
-}
-
 # The whole u-boot environment with one fw_printenv call, into FWENV
 declare -A FWENV
+# FWENV_KEYS lists what is used from the cache; the grep keeps the parse loop
+# to those lines (parsing all ~270 variables in bash took ~100 ms).
+FWENV_KEYS='overclock_profile|operator_name|call|locator|wireguard_enabled|classifier_enabled|refclk_auto|refclk_source'
 load_fwenv () {
   local _l
   FWENV=()
   while IFS= read -r _l; do
-    [[ $_l == *=* ]] && FWENV[${_l%%=*}]=${_l#*=}
-  done < <(fw_printenv 2>/dev/null)
+    FWENV[${_l%%=*}]=${_l#*=}
+  done < <(fw_printenv 2>/dev/null | grep -E "^($FWENV_KEYS)=")
+}
+
+# Every fw_printenv reads the environment from QSPI flash, so the 2 s loop
+# does not call it each cycle: FWENV is reloaded only when
+#  - env_dirty was called, i.e. this script has just written the environment
+#    (fw_setenv in a cmd/ handler; those run in subshells, so the marker is a
+#    file, set after the write has finished), or
+#  - FWENV_TTL seconds have passed, which bounds how stale a value written by
+#    anything else (ssh, update.sh, S22refclk, the web UI) can be.
+FWENV_TTL=60
+FWENV_DIRTY=/tmp/api_controller.env_dirty
+FWENV_AT=-1
+env_dirty () { : > "$FWENV_DIRTY"; }
+FWENV_RELOADED=0
+refresh_fwenv () {
+  FWENV_RELOADED=0
+  if [ "$FWENV_AT" -lt 0 ] || [ -e "$FWENV_DIRTY" ] || [ $(( SECONDS - FWENV_AT )) -ge "$FWENV_TTL" ]; then
+    rm -f "$FWENV_DIRTY"
+    load_fwenv
+    FWENV_AT=$SECONDS
+    FWENV_RELOADED=1
+  fi
 }
 
 # prefix_to_mask without the subshell: the mask in REPLY
@@ -353,24 +342,17 @@ publish_vpn_status () {
 }
 
 # ============================================================
-#  DATA PUBLISHING
+#  DATA PUBLISHING: slow-changing values (bash)
+#
+#  What changes every few seconds (cpu, temperatures, rates, the AD9361
+#  attributes, sweep and overload state, LEDs) is sampled by the awk process
+#  started below. Everything here changes rarely, so it is looked at every
+#  SLOW_TICKS cycles, on a command, or when the u-boot environment was just
+#  rewritten. publish() only sends a topic when its value changed, so a run
+#  that finds nothing new sends nothing.
 # ============================================================
 
-dump_data () {
-  # Everything below runs every 2 s, so it avoids forking: files are read
-  # with rd (bash builtins, no $(...) subshell), the u-boot environment is
-  # read with one fw_printenv per cycle, and the AD9361/DMA status registers
-  # go through debugfs directly instead of iio_attr. The published topics and
-  # values are the same as before.
-  local K
-  for K in "${!VMAP[@]}"; do rd "$K"; publish "${VMAP[$K]}" "$REPLY"; done
-  for K in "${!cVMAP[@]}"; do rd "$K"; publish "${cVMAP[$K]}" "$REPLY"; done
-
-  rd "${folder}xo_correction"; publish "system/xo_correction" "$REPLY"
-
-  load_fwenv
-  [ -n "${FWENV[overclock_profile]}" ] && publish "system/overclock" "${FWENV[overclock_profile]}"
-
+dump_static () {
   rd /etc/serial; publish "main/serial" "$REPLY"
   publish "main/hw_model"          "$STATIC_HW_MODEL"
   publish "main/fw_version"        "$STATIC_FW_VERSION"
@@ -381,18 +363,30 @@ dump_data () {
   [ -n "$STATIC_BR" ]    && publish "main/buildroot" "$STATIC_BR"
   [ -n "$STATIC_FPGA" ]  && publish "main/fpga"      "$STATIC_FPGA"
   [ -n "$IIO_VERSION" ] && publish "main/iio" "$IIO_VERSION"
+}
 
-  # Station identity — device is the source of truth (u-boot env), the
+# Topics that come from the u-boot environment (FWENV cache)
+dump_fwenv () {
+  [ -n "${FWENV[overclock_profile]}" ] && publish "system/overclock" "${FWENV[overclock_profile]}"
+
+  # Station identity - device is the source of truth (u-boot env), the
   # Dashboard's Operator page reflects these instead of its own localStorage.
   publish "operator/name"     "${FWENV[operator_name]}"
   publish "operator/callsign" "${FWENV[call]}"
   publish "operator/locator"  "${FWENV[locator]}"
 
   if [ "${FWENV[wireguard_enabled]}" = "1" ]; then publish "vpn/enabled" on; else publish "vpn/enabled" off; fi
-  publish_vpn_status
 
   if [ "${FWENV[classifier_enabled]}" = "1" ]; then publish "classifier/enabled" on; else publish "classifier/enabled" off; fi
 
+  # what the sampler needs from the environment for the ADF4001 reference
+  if [ -n "$SAMPLER_REFCLK" ]; then
+    refclk_mode
+    echo "refclk $REPLY ${FWENV[refclk_source]:-internal}" >&7
+  fi
+}
+
+dump_clkref () {
   # Reference clock status. On boards with the vctcxo_lock IP (VCXO_BASE
   # set at startup — see top of file), read real registers per
   # vctcxo_lock.md: 0x0C dac_ref_sel selects the source (there is no
@@ -432,24 +426,7 @@ dump_data () {
     else
       publish "system/clkref/correction" "n/a"
     fi
-  elif [ "$REFCLK_HW" = adf4001 ] && refclk_read; then
-    # ADF4001 boards: everything comes from the FPGA controller
-    publish "system/clkref/hw"         "adf4001"
-    publish "system/clkref/mode"       "$(refclk_mode)"
-    publish "system/clkref/present"    "$REF_PRESENT"
-    publish "system/clkref/lock"       "$REF_LOCK"
-    publish "system/clkref/cp"         "$REF_CP"
-    publish "system/clkref/state"      "$REF_STATE"
-    publish "system/clkref/count"      "$REF_COUNT"
-    if [ "$REF_PRESENT" = 1 ]; then
-      publish "system/clkref/source"    "10mhz"
-      publish "system/clkref/frequency" "${REFCLK_NOMINAL_HZ:-10000000}"
-    else
-      publish "system/clkref/source"    "none"
-      publish "system/clkref/frequency" "n/a"
-    fi
-    publish "system/clkref/correction" "n/a"
-  else
+  elif [ -z "$SAMPLER_REFCLK" ]; then
     local _clkref_src; _clkref_src=${FWENV[refclk_source]}
     _clkref_src=${_clkref_src:-internal}
     publish "system/clkref/source"      "$_clkref_src"
@@ -461,9 +438,10 @@ dump_data () {
     publish "system/clkref/frequency"   "n/a"
     publish "system/clkref/correction"  "n/a"
   fi
+}
 
+dump_net () {
   local _iface _cidr _mac _gw _dns _line _f
-  rd /proc/sys/kernel/hostname; publish "net/hostname" "${REPLY:-n/a}"
   # default route: the first line of /proc/net/route with destination 0,
   # gateway in little-endian hex
   _gw=""
@@ -497,206 +475,21 @@ dump_data () {
     fi
     [ -n "$_mac" ] && publish "net/$_iface/mac" "$_mac"
   done
+}
 
-  # Handle Sweep Status Verification Safely
-  # Re-derive sweep state from LIVE signals only (hardware fastlock pin +
-  # current hardware SR) — never from the /tmp/sweep_on cache itself, which
-  # otherwise self-latches: once a high SR (>43 MHz) sets it to "1", changing
-  # the sample rate back down via cmd/rx/sampling (which doesn't touch this
-  # file) left it stuck at "1" forever, permanently skipping the sync branch
-  # below and leaving state/rx/span stuck at the old high value.
-  local sweep_hw s_freq s_span hw_sr
-  rd_raw "${debug_folder}adi,rx-fastlock-pincontrol-enable"; sweep_hw=$REPLY
-  rd_raw /tmp/sweep_frequency; s_freq=$REPLY
-  rd_raw /tmp/sweep_span; s_span=$REPLY
-  rd "${folder}in_voltage_sampling_frequency"; hw_sr=$REPLY
+# iio_ws_proxy and gpsd: one cat over /proc/*/comm instead of pgrep/pidof
+dump_procs () {
+  local _comms _have_gpsd=0
+  _comms=$'\n'$(cat /proc/[0-9]*/comm 2>/dev/null)$'\n'
+  case $_comms in
+    *iio_ws_proxy*) publish "system/iqtape" "on";  publish "system/siggen" "on" ;;
+    *)              publish "system/iqtape" "off"; publish "system/siggen" "off" ;;
+  esac
+  case $_comms in *$'\n'gpsd$'\n'*) _have_gpsd=1 ;; esac
 
-  if [ "$sweep_hw" == "1" ] || { [ "$hw_sr" != "n/a" ] && [ "${hw_sr:-0}" -gt "43000000" ]; }; then
-    publish "rx/sweep/engaged" "1"
-    publish "rx/sweep/activate" "1"
-    echo "1" > /tmp/sweep_on
-  else
-    publish "rx/sweep/engaged" "0"
-    publish "rx/sweep/activate" "0"
-    echo "0" > /tmp/sweep_on
-    # In single-band mode (not sweep, not DDC), keep sweep_span in sync with the
-    # actual hardware SR.  Fixes stale /tmp/sweep_span when api_controller starts
-    # before the AD9361 settles at its final rate (e.g. init reads 2.4 MHz but
-    # hardware later lands at 30.72 MHz).
-    # Guard: skip when span < 2.4 MHz — that signals DDC mode where the display
-    # span is intentionally smaller than the hardware SR.
-    if [ "${s_span:-0}" -ge "2400000" ]; then
-      if [ "$hw_sr" != "n/a" ] && [ -n "$hw_sr" ] && [ "${hw_sr:-0}" -ge "2400000" ]; then
-        s_span=$hw_sr
-        echo "$hw_sr" > /tmp/sweep_span
-      fi
-    fi
-  fi
-
-  publish "rx/sweep/frequency" "${s_freq:-0}"
-  publish "rx/span"            "${s_span:-0}"
-  publish "rx/sweep/span"      "${s_span:-0}"
-  if [ -r "${folder}filter_fir_config" ]; then
-    rd_raw "${folder}filter_fir_config"
-    publish "main/fir_config" "${REPLY%%$'\n'*}"
-  else
-    publish "main/fir_config" "n/a"
-  fi
-
-  rd "${adc_folder}buffer/length"; publish "rx/buffer_size" "$REPLY"
-  rd "${dds_folder}buffer/length"; publish "tx/buffer_size" "$REPLY"
-
-  reg_read "$debug_folder" 0x5E; rx_overload=$REPLY
-  rx_overload=$((rx_overload & 1))
-  publish "rx/overload" "$rx_overload"
-
-  reg_read "$debug_folder" 0x5F; tx_overload=$REPLY
-  if (( (tx_overload & 0x7C) != 0 )); then
-    publish "tx/overload" "1"
-  else
-    publish "tx/overload" "0"
-  fi
-
-  read -r _ cpu_u cpu_n cpu_s cpu_id cpu_iw cpu_ir cpu_sf _ < /proc/stat
-  local cpu_total=$(( cpu_u + cpu_n + cpu_s + cpu_id + cpu_iw + cpu_ir + cpu_sf ))
-  local cpu_work=$(( cpu_total - cpu_id - cpu_iw ))
-  if [ "$CPU_PREV_TOTAL" -gt 0 ]; then
-    local cpu_dt=$(( cpu_total - CPU_PREV_TOTAL ))
-    local cpu_dw=$(( cpu_work - CPU_PREV_WORK ))
-    local cpu_sample=0
-    [ "$cpu_dt" -gt 0 ] && cpu_sample=$(( cpu_dw * 100 / cpu_dt ))
-    [ "$cpu_sample" -gt 100 ] && cpu_sample=100
-    CPU_EMA=$(( (CPU_EMA * 7 + cpu_sample * 3) / 10 ))
-    publish "main/cpu" "$CPU_EMA"
-  fi
-  CPU_PREV_TOTAL=$cpu_total
-  CPU_PREV_WORK=$cpu_work
-
-  local mem_total=1 mem_avail=1
-  while IFS=' ' read -r mem_key mem_val _; do
-    case $mem_key in
-      MemTotal:)     [ "$mem_val" -gt 0 ] && mem_total=$mem_val ;;
-      MemAvailable:) mem_avail=$mem_val; break ;;
-    esac
-  done < /proc/meminfo
-  publish "main/mem" $(( (mem_total - mem_avail) * 100 / mem_total ))
-
-  local temp_raw; rd "${folder}in_temp0_input"; temp_raw=$REPLY
-  [ "$temp_raw" != "n/a" ] && publish "main/temp" $(( temp_raw / 1000 ))
-
-  local fpga_raw; rd "${xadc_folder}in_temp0_input"; fpga_raw=$REPLY
-  if [ "$fpga_raw" = "n/a" ] && [ -n "$xadc_folder" ] && [ "$xadc_folder" != "/" ]; then
-    local xraw xoff; rd "${xadc_folder}in_temp0_raw"; xraw=$REPLY; rd "${xadc_folder}in_temp0_offset"; xoff=$REPLY
-    [ "$xraw" != "n/a" ] && fpga_raw=$(( (xraw + xoff) * 123 ))
-  fi
-  [ "$fpga_raw" != "n/a" ] && publish "main/fpga_temp" $(( fpga_raw / 1000 - 20 ))
-
-  local uptime_s; read -r uptime_s _ < /proc/uptime
-  publish "main/uptime" "${uptime_s%%.*}"
-
-  # both DMA interrupt counts in one pass over /proc/interrupts (the sum of
-  # every numeric field after the first, as the former awk did)
-  local tx_dma_now="" rx_dma_now="" _sum _w
-  while read -r _line; do
-    case $_line in
-      *7c42*|*7c40*)
-        _sum=0
-        set -f; set -- $_line; set +f; shift
-        for _w in "$@"; do [[ $_w =~ ^[0-9]+$ ]] && _sum=$(( _sum + 10#$_w )); done
-        case $_line in
-          *7c42*) [ -z "$tx_dma_now" ] && tx_dma_now=$_sum ;;
-          *)      [ -z "$rx_dma_now" ] && rx_dma_now=$_sum ;;
-        esac ;;
-    esac
-  done < /proc/interrupts
-
-  local tx_dma_rate=0
-  if [ -n "$tx_dma_now" ] && [ "$TX_DMA_PREV" -gt 0 ]; then
-    tx_dma_rate=$(( (tx_dma_now - TX_DMA_PREV) / 2 ))
-    publish "tx/dma_transfer" "$tx_dma_rate"
-  fi
-  [ -n "$tx_dma_now" ] && TX_DMA_PREV=$tx_dma_now
-
-  reg_read "$dds_debug_folder" 0x80000088; tx_under_raw=$REPLY
-  if [ -n "$tx_under_raw" ] && (( (tx_under_raw & 4) != 0 )) && (( tx_dma_rate > 0 )); then
-    publish "tx/underflow" "1"
-    echo "0x80000088 $tx_under_raw" > "${dds_debug_folder}direct_reg_access" 2>/dev/null
-  else
-    publish "tx/underflow" "0"
-  fi
-
-  local rx_dma_rate=0
-  if [ -n "$rx_dma_now" ] && [ "$RX_DMA_PREV" -gt 0 ]; then
-    rx_dma_rate=$(( (rx_dma_now - RX_DMA_PREV) / 2 ))
-    publish "rx/dma_transfer" "$rx_dma_rate"
-  fi
-  [ -n "$rx_dma_now" ] && RX_DMA_PREV=$rx_dma_now
-
-  reg_read "$adc_debug_folder" 0x80000088; rx_under_raw=$REPLY
-  if [ -n "$rx_under_raw" ] && (( (rx_under_raw & 4) != 0 )) && (( rx_dma_rate > 0 )); then
-    publish "rx/underflow" "1"
-    echo "0x80000088 $rx_under_raw" > "${adc_debug_folder}direct_reg_access" 2>/dev/null
-  else
-    publish "rx/underflow" "0"
-  fi
-
-  # both interfaces in one pass over /proc/net/dev (fields 2 and 10 of the
-  # interface's line, as the former grep | awk did)
-  local iq_rx="" iq_tx="" usb_rx="" usb_tx="" _a _b
-  while read -r _line; do
-    case $_line in
-      "${IQ_IFF}:"*|usb0:*)
-        set -f; set -- $_line; set +f
-        _a=$2; _b=${10}
-        case $_line in
-          "${IQ_IFF}:"*) [ -z "$iq_rx" ] && { iq_rx=$_a; iq_tx=$_b; } ;;
-        esac
-        case $_line in
-          usb0:*) [ -z "$usb_rx" ] && { usb_rx=$_a; usb_tx=$_b; } ;;
-        esac ;;
-    esac
-  done < /proc/net/dev
-  if [ -n "$iq_rx" ]; then
-    if [ "$IQ_INIT" -eq 1 ]; then
-      publish "rx/rate" $(( (iq_rx - IQ_RX_PREV) / 2 ))
-      publish "tx/rate" $(( (iq_tx - IQ_TX_PREV) / 2 ))
-    fi
-    IQ_RX_PREV=$iq_rx
-    IQ_TX_PREV=$iq_tx
-    IQ_INIT=1
-  fi
-
-  if [ -n "$usb_rx" ]; then
-    if [ "$USB_INIT" -eq 1 ]; then
-      publish "usb/rx_rate" $(( (usb_rx - USB_RX_PREV) / 2 ))
-      publish "usb/tx_rate" $(( (usb_tx - USB_TX_PREV) / 2 ))
-    fi
-    USB_RX_PREV=$usb_rx
-    USB_TX_PREV=$usb_tx
-    USB_INIT=1
-  fi
-
-  # iio_ws_proxy and gpsd: one pass over /proc/*/comm instead of pgrep/pidof
-  local _have_proxy=0 _have_gpsd=0 _comm
-  for _f in /proc/[0-9]*/comm; do
-    { read -r _comm < "$_f"; } 2>/dev/null || continue
-    case $_comm in
-      *iio_ws_proxy*) _have_proxy=1 ;;
-    esac
-    [ "$_comm" = gpsd ] && _have_gpsd=1
-  done
-  if [ "$_have_proxy" = 1 ]; then
-    publish "system/iqtape" "on"
-    publish "system/siggen" "on"
-  else
-    publish "system/iqtape" "off"
-    publish "system/siggen" "off"
-  fi
-
-  # GPS fix and Maidenhead locator — poll via gpsd every 5 cycles (~10 s)
+  # GPS fix and Maidenhead locator, polled through gpsd
   if [ "$_have_gpsd" = 1 ] && [ "$HAVE_GPSPIPE" = 1 ]; then
-    GPS_TICK=$(( GPS_TICK + 1 ))
-    [ $(( GPS_TICK % 5 )) -eq 1 ] && poll_gps &
+    poll_gps &
   else
     printf 'none' > /tmp/gps_fix
   fi
@@ -705,20 +498,21 @@ dump_data () {
   rd_raw /tmp/gps_locator; _gloc=$REPLY
   publish "system/gps/fix" "${_gfix:-none}"
   [ -n "$_gloc" ] && publish "system/gps/locator" "$_gloc"
-
-  # Board LEDs (leds-gpio, /sys/class/leds/<label>) — reported to the
-  # Dashboard's GPIO page as gpio/<label>. Note led0 normally carries the
-  # kernel "heartbeat" trigger, so it will keep blinking on its own in the
-  # UI; that trigger also means a manual cmd/gpio/led0 toggle can get
-  # immediately overridden by the next heartbeat pulse.
-  local _led_dir _led _b
-  for _led_dir in /sys/class/leds/*/; do
-    [ -d "$_led_dir" ] || continue
-    _led=${_led_dir%/}; _led=${_led##*/}
-    rd "${_led_dir}brightness"; _b=$REPLY
-    if [ "$_b" != "n/a" ] && [ "$_b" -gt 0 ] 2>/dev/null; then publish "gpio/$_led" 1; else publish "gpio/$_led" 0; fi
-  done
 }
+
+# $1 = 1 for everything (start, after a command), else only what can change
+# on its own. $2 = 1 to include the network block and the process scan, which
+# run at the slower NET_TICKS cadence.
+dump_slow () {
+  local full=$1 net=$2
+  [ "$full" = 1 ] && dump_static
+  refresh_fwenv
+  if [ "$full" = 1 ] || [ "$FWENV_RELOADED" = 1 ]; then dump_fwenv; fi
+  publish_vpn_status
+  dump_clkref
+  if [ "$full" = 1 ] || [ "$net" = 1 ]; then dump_net; dump_procs; fi
+}
+
 
 do_sweep_stop () {
   echo 0 > "${debug_folder}adi,rx-fastlock-pincontrol-enable"
@@ -771,27 +565,36 @@ gpioset gpiochip0 65=0
 # ============================================================
 
 poll_gps () {
-  local raw fix="none" lat="" lon="" locator=""
+  local raw fix="none" lat="" lon="" locator="" mode=""
   raw=$(timeout 3 gpspipe -w -n 15 2>/dev/null | grep -m1 '"class":"TPV"')
   if [ -n "$raw" ]; then
-    local mode
-    mode=$(printf '%s' "$raw" | awk -F'"mode":' 'NF>1{split($2,a,/[^0-9]/);print a[1]}')
-    lat=$(printf '%s'  "$raw" | awk -F'"lat":'  'NF>1{split($2,a,/[,}]/);print a[1]}')
-    lon=$(printf '%s'  "$raw" | awk -F'"lon":'  'NF>1{split($2,a,/[,}]/);print a[1]}')
+    # fields cut out with the shell's own regex matcher (this used to be three awk runs)
+    [[ $raw =~ \"mode\":([0-9]+) ]] && mode=${BASH_REMATCH[1]}
+    [[ $raw =~ \"lat\":([^,\}]+) ]] && lat=${BASH_REMATCH[1]}
+    [[ $raw =~ \"lon\":([^,\}]+) ]] && lon=${BASH_REMATCH[1]}
     case "${mode:-0}" in
       3) fix="3D" ;;
       2) fix="2D" ;;
       *) fix="none" ;;
     esac
     if [ -n "$lat" ] && [ -n "$lon" ]; then
-      locator=$(awk -v la="$lat" -v lo="$lon" 'BEGIN {
-        lo += 180; la += 90
-        A = int(lo / 20);        B = int(la / 10)
-        C = int((lo % 20) / 2);  D = int(la % 10)
-        E = int((lo % 2) * 12);  F = int((la % 1) * 24)
-        printf "%c%c%d%d%c%c", 65+A, 65+B, C, D, 97+E, 97+F
-      }')
-      printf '%s' "$locator" > /tmp/gps_locator
+      # the locator cell is ~2.5 x 5 km: skip the awk run while the position
+      # has not moved in the third decimal (~100 m)
+      local _ll=""
+      [[ $lat =~ ^(-?[0-9]+\.[0-9]{0,3}) ]] && _ll=${BASH_REMATCH[1]}
+      [[ $lon =~ ^(-?[0-9]+\.[0-9]{0,3}) ]] && _ll="$_ll,${BASH_REMATCH[1]}"
+      rd_raw /tmp/gps_ll
+      if [ "$_ll" != "$REPLY" ] || [ ! -s /tmp/gps_locator ]; then
+        printf '%s' "$_ll" > /tmp/gps_ll
+        locator=$(awk -v la="$lat" -v lo="$lon" 'BEGIN {
+          lo += 180; la += 90
+          A = int(lo / 20);        B = int(la / 10)
+          C = int((lo % 20) / 2);  D = int(la % 10)
+          E = int((lo % 2) * 12);  F = int((la % 1) * 24)
+          printf "%c%c%d%d%c%c", 65+A, 65+B, C, D, 97+E, 97+F
+        }')
+        printf '%s' "$locator" > /tmp/gps_locator
+      fi
     fi
   fi
   printf '%s' "$fix" > /tmp/gps_fix
@@ -1057,6 +860,7 @@ parse_cmd () {
         *) return ;;
       esac
       /etc/init.d/S22refclk set "$val" >/dev/null 2>&1
+      env_dirty
       publish_force "system/clkref/mode" "$val"
     ;;
     system/reboot)
@@ -1079,7 +883,7 @@ parse_cmd () {
     ;;
     system/overclock)
       [[ "$val" =~ ^[a-zA-Z0-9_.+-]+$ ]] || return
-      ( fw_setenv overclock_profile "$val" 2>/dev/null
+      ( fw_setenv overclock_profile "$val" 2>/dev/null; env_dirty
         /usr/bin/mosquitto_pub -r -i "tezuka_oc" -t "state/system/overclock" -m "$val" ) &
     ;;
     vpn/enabled)
@@ -1088,10 +892,10 @@ parse_cmd () {
           publish_force "vpn/enabled" "off"
           return
         fi
-        fw_setenv wireguard_enabled "1" 2>/dev/null &
+        { fw_setenv wireguard_enabled "1" 2>/dev/null; env_dirty; } &
         /etc/init.d/S51wireguard start
       else
-        fw_setenv wireguard_enabled "0" 2>/dev/null &
+        { fw_setenv wireguard_enabled "0" 2>/dev/null; env_dirty; } &
         /etc/init.d/S51wireguard stop
       fi
       publish_force "vpn/enabled" "$val"
@@ -1122,10 +926,10 @@ parse_cmd () {
     ;;
     classifier/enabled)
       if [ "$val" = "on" ]; then
-        fw_setenv classifier_enabled "1" 2>/dev/null &
+        { fw_setenv classifier_enabled "1" 2>/dev/null; env_dirty; } &
         /etc/init.d/S61classifier start
       else
-        fw_setenv classifier_enabled "0" 2>/dev/null &
+        { fw_setenv classifier_enabled "0" 2>/dev/null; env_dirty; } &
         /etc/init.d/S61classifier stop
       fi
       publish_force "classifier/enabled" "$val"
@@ -1167,19 +971,19 @@ parse_cmd () {
     ;;
     operator/name)
       [[ "$val" =~ ^[a-zA-Z0-9\ ._-]*$ ]] || return
-      fw_setenv operator_name "$val" 2>/dev/null &
+      { fw_setenv operator_name "$val" 2>/dev/null; env_dirty; } &
       publish_force "operator/name" "$val"
     ;;
     operator/callsign)
       # No "/" — it's a topic-level separator and this gets embedded in
       # pluto/<callsign>/... topics.
       [[ "$val" =~ ^[a-zA-Z0-9_-]*$ ]] || return
-      fw_setenv call "$val" 2>/dev/null &
+      { fw_setenv call "$val" 2>/dev/null; env_dirty; } &
       publish_force "operator/callsign" "$val"
     ;;
     operator/locator)
       [[ "$val" =~ ^[a-zA-Z0-9]*$ ]] || return
-      fw_setenv locator "$val" 2>/dev/null &
+      { fw_setenv locator "$val" 2>/dev/null; env_dirty; } &
       publish_force "operator/locator" "$val"
     ;;
     gpio/*)
@@ -1237,7 +1041,7 @@ parse_cmd () {
     system/setenv/*)
       local param="${cmd#system/setenv/}"
       [[ "$param" =~ ^[a-zA-Z0-9_]+$ ]] || return
-      ( fw_setenv "$param" "$val" 2>/dev/null
+      ( fw_setenv "$param" "$val" 2>/dev/null; env_dirty
         result=$(fw_printenv "$param" 2>/dev/null)
         /usr/bin/mosquitto_pub -r -i "tezuka_env" \
           -t "state/system/env/$param" -m "${result#*=}" ) &
@@ -1303,22 +1107,284 @@ parse_cmd () {
 }
 
 # ============================================================
-#  STATE FOR DELTA CALCULATIONS
+#  SAMPLER
 # ============================================================
 
-CPU_PREV_TOTAL=0
-CPU_PREV_WORK=0
-CPU_EMA=0       
-TX_DMA_PREV=0
-RX_DMA_PREV=0
-IQ_IFF="eth0"   
-IQ_RX_PREV=0
-IQ_TX_PREV=0
-IQ_INIT=0       
-USB_RX_PREV=0
-USB_TX_PREV=0
-USB_INIT=0
-GPS_TICK=0
+FLUSH_FLAG=/tmp/api_controller.flush
+SLOW_TICKS=5        # bash-side values: every 5 cycles (10 s)
+NET_TICKS=6         # network block, process scan, GPS: every 6th of those (60 s)
+RESEND_TICKS=30     # re-send every retained topic once a minute (30 cycles)
+
+# What the awk sampler publishes as-is: kind, tier, topic, file. Kinds: r =
+# the file as it is, h = empty -> n/a, f = first line only, l = LED (brightness
+# > 0 -> 1). Tier 0 is read every cycle, tier 1 (settings that only change when
+# somebody sets them; a command forces a read) every SLOW_TICKS cycles, and
+# tier 2 (capability lists, buffer sizes, hostname) every 6th of those.
+SAMPLER_CFG=/tmp/api_controller.watch
+{
+  for K in "${!VMAP[@]}"; do
+    case ${VMAP[$K]} in
+      rx/rssi|rx/gain|tx/gain) _t=0 ;;
+      *) _t=1 ;;
+    esac
+    printf 'r\t%s\t%s\t%s\n' "$_t" "${VMAP[$K]}" "$K"
+  done
+  for K in "${!cVMAP[@]}"; do printf 'r\t2\t%s\t%s\n' "${cVMAP[$K]}" "$K"; done
+  printf 'r\t1\t%s\t%s\n' system/xo_correction "${folder}xo_correction"
+  printf 'r\t2\t%s\t%s\n' rx/buffer_size "${adc_folder}buffer/length"
+  printf 'r\t2\t%s\t%s\n' tx/buffer_size "${dds_folder}buffer/length"
+  printf 'f\t2\t%s\t%s\n' main/fir_config "${folder}filter_fir_config"
+  printf 'h\t2\t%s\t%s\n' net/hostname /proc/sys/kernel/hostname
+  for _l in /sys/class/leds/*/; do
+    [ -d "$_l" ] || continue
+    _n=${_l%/}; printf 'l\t0\tgpio/%s\t%sbrightness\n' "${_n##*/}" "$_l"
+  done
+} > "$SAMPLER_CFG"
+unset _l _n _t
+
+# debugfs folders with a direct_reg_access (the sampler checks every time that
+# the file is there, so it recovers when the IIO drivers are reloaded)
+_dbg=$debug_folder; _adcdbg=$adc_debug_folder; _ddsdbg=$dds_debug_folder
+_xadc=$xadc_folder
+# ADF4001 reference lines (PlutoSky R2): read in the sampler, one gpioget per slow cycle
+SAMPLER_REFCLK=""; _refchip=""; _refoffs=""
+if [ -z "$VCXO_BASE" ] && [ "$REFCLK_HW" = adf4001 ]; then
+  SAMPLER_REFCLK=1; _refchip=$REFCLK_CHIP
+  _b=${REFCLK_EMIO_BASE:-54}
+  _refoffs="$(( _b + ${REFCLK_I_PRESENT:-33} )) $(( _b + ${REFCLK_I_CP:-35} )) $(( _b + ${REFCLK_I_LOCK:-52} )) $(( _b + ${REFCLK_I_STATE:-53} )) $(( _b + ${REFCLK_I_STATE:-53} + 1 ))"
+  for _i in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    _refoffs="$_refoffs $(( _b + ${REFCLK_I_COUNT:-36} + _i ))"
+  done
+  unset _b _i
+fi
+_ser=""; [ -n "$SERIAL_FD" ] && _ser="/dev/fd/$SERIAL_FD"
+
+read -r -d '' SAMPLER_AWK <<'AWKEOF'
+# Sampler for the values that change every few seconds. One long-lived awk
+# process replaces what used to be ~2400 lines of interpreted bash per cycle.
+# Input lines on stdin: "tick" (sample now), "flush" (forget what was
+# published, so the next tick re-sends everything).  Output: "state/<topic>\t<value>"
+# lines for mqtt_pubd, and only for topics whose value changed (plus a full
+# re-send every HB_TICKS ticks, so a restarted broker gets its retained topics back).
+function rdf(p,   l, v, n, r) {
+  r = (getline l < p)
+  if (r < 0) { close(p); return "n/a" }
+  v = ""; n = 0
+  while (r > 0) { v = (n ? v "\n" l : l); n++; r = (getline l < p) }
+  close(p)
+  return v
+}
+function out(t, v) {
+  printf "state/%s\t%s\n", t, v
+  ob += length(t) + length(v) + 8
+  if (ob > 500) { fflush(); ob = 0 }
+}
+function emit(t, v) {
+  v = v ""
+  if ((t in last) && last[t] == v) return
+  last[t] = v
+  out(t, v)
+  if (serial != "") printf "%s %s\n", t, v > serial
+}
+function wr(p, v) { printf "%s\n", v > p; close(p) }
+function wok(p,   l, r) { r = (getline l < p); close(p); return r >= 0 }
+# the debugfs files vanish when the FPGA image or the IIO drivers are reloaded,
+# and awk exits when it cannot open a file for writing, so check first
+function regread(dbg, addr,   p, l, r) {
+  if (dbg == "") return ""
+  p = dbg "direct_reg_access"
+  if (!wok(p)) return ""
+  printf "%s\n", addr > p; close(p)
+  r = (getline l < p); close(p)
+  return (r > 0) ? l : ""
+}
+function bit(v, n,   p) { p = 1; while (n-- > 0) p *= 2; return int((v + 0) / p) % 2 }
+function num(x) { return sprintf("%.0f", x) }
+
+BEGIN {
+  FS = "\t"
+  nw = 0
+  while ((getline line < cfg) > 0) {
+    split(line, a, "\t"); nw++; wk[nw] = a[1]; wi[nw] = a[2]; wt[nw] = a[3]; wp[nw] = a[4]
+  }
+  close(cfg)
+  if (hb_ticks == "") hb_ticks = 30
+  if (slow_ticks == "") slow_ticks = 5
+  nt = -1
+}
+
+$0 == "flush" { fl = 1; next }
+index($0, "refclk ") == 1 { split($0, rc, " "); rmode = rc[2]; rsrc = rc[3]; next }
+$0 != "tick" { next }
+
+{
+  # leave when the script that started us is gone
+  if ((getline l < ("/proc/" mainpid "/stat")) < 0) exit
+  close("/proc/" mainpid "/stat")
+  nt++
+  all = 0
+  if (fl) { delete last; fl = 0; all = 1 }
+  slow = (all || nt % slow_ticks == 0)
+  slow2 = (all || nt % (slow_ticks * 6) == 0)
+
+  # files published as they are (tier 1 every slow_ticks cycles, tier 2 every 6th of those)
+  for (i = 1; i <= nw; i++) {
+    if (wi[i] == 1 && !slow) continue
+    if (wi[i] == 2 && !slow2) continue
+    v = rdf(wp[i])
+    if (wk[i] == "h") { if (v == "") v = "n/a" }
+    else if (wk[i] == "f") { if (v != "n/a") { j = index(v, "\n"); if (j) v = substr(v, 1, j - 1) } }
+    else if (wk[i] == "l") v = (v != "n/a" && v + 0 > 0) ? 1 : 0
+    emit(wt[i], v)
+  }
+
+  # sweep state, from live signals only, never from /tmp/sweep_on itself (that
+  # latches: a high rate once set it to 1, and changing the rate back down
+  # through cmd/rx/sampling does not touch the file)
+  if (slow) {
+  hw = rdf(dbgdir "adi,rx-fastlock-pincontrol-enable"); if (hw == "n/a") hw = ""
+  sf = rdf("/tmp/sweep_frequency"); if (sf == "n/a") sf = ""
+  ss = rdf("/tmp/sweep_span"); if (ss == "n/a") ss = ""
+  hsr = rdf(folder "in_voltage_sampling_frequency")
+  if (hw == "1" || (hsr != "n/a" && hsr + 0 > 43000000)) {
+    emit("rx/sweep/engaged", 1); emit("rx/sweep/activate", 1); wr("/tmp/sweep_on", "1")
+  } else {
+    emit("rx/sweep/engaged", 0); emit("rx/sweep/activate", 0); wr("/tmp/sweep_on", "0")
+    # single-band mode: keep sweep_span in step with the hardware rate
+    if (ss + 0 >= 2400000 && hsr != "n/a" && hsr != "" && hsr + 0 >= 2400000) { ss = hsr; wr("/tmp/sweep_span", hsr) }
+  }
+  emit("rx/sweep/frequency", (sf == "" ? 0 : sf))
+  emit("rx/span", (ss == "" ? 0 : ss))
+  emit("rx/sweep/span", (ss == "" ? 0 : ss))
+  }
+
+  v = regread(dbg, "0x5E"); emit("rx/overload", bit(v, 0))
+  v = regread(dbg, "0x5F"); emit("tx/overload", (int((v + 0) / 4) % 32 != 0) ? 1 : 0)
+
+  # cpu load, smoothed
+  getline l < "/proc/stat"; close("/proc/stat")
+  split(l, c, " ")
+  tot = c[2] + c[3] + c[4] + c[5] + c[6] + c[7] + c[8]
+  wrk = tot - c[5] - c[6]
+  if (ptot > 0) {
+    dt = tot - ptot; dw = wrk - pwrk; cs = 0
+    if (dt > 0) cs = int(dw * 100 / dt)
+    if (cs > 100) cs = 100
+    ema = int((ema * 7 + cs * 3) / 10)
+    emit("main/cpu", ema)
+  }
+  ptot = tot; pwrk = wrk
+
+  if (slow) {
+  mt = 1; ma = 1
+  while ((getline l < "/proc/meminfo") > 0) {
+    split(l, m, " ")
+    if (m[1] == "MemTotal:") { if (m[2] + 0 > 0) mt = m[2] }
+    else if (m[1] == "MemAvailable:") { ma = m[2]; break }
+  }
+  close("/proc/meminfo")
+  emit("main/mem", int((mt - ma) * 100 / mt))
+
+  v = rdf(folder "in_temp0_input")
+  if (v != "n/a") emit("main/temp", int(v / 1000))
+  v = rdf(xadc "in_temp0_input")
+  if (v == "n/a" && xadc != "" && xadc != "/") {
+    xr = rdf(xadc "in_temp0_raw"); xo = rdf(xadc "in_temp0_offset")
+    if (xr != "n/a") v = (xr + xo) * 123
+  }
+  if (v != "n/a") emit("main/fpga_temp", int(v / 1000) - 20)
+  }
+
+  getline l < "/proc/uptime"; close("/proc/uptime")
+  split(l, u, " "); j = index(u[1], "."); emit("main/uptime", j ? substr(u[1], 1, j - 1) : u[1])
+
+  # DMA interrupt counts: sum of the numeric fields on the 7c42 (tx) and 7c40 (rx) lines
+  htx = 0; hrx = 0
+  while ((getline l < "/proc/interrupts") > 0) {
+    if (!index(l, "7c4")) continue
+    if (index(l, "7c42")) w = 1; else if (index(l, "7c40")) w = 2; else continue
+    n = split(l, f, " "); s = 0
+    for (j = 2; j <= n; j++) if (f[j] ~ /^[0-9]+$/) s += f[j]
+    if (w == 1) { if (!htx) { htx = 1; txn = s } } else { if (!hrx) { hrx = 1; rxn = s } }
+  }
+  close("/proc/interrupts")
+
+  txr = 0
+  if (htx && txp > 0) { txr = int((txn - txp) / 2); emit("tx/dma_transfer", num(txr)) }
+  if (htx) txp = txn
+  v = (txr > 0) ? regread(ddsdbg, "0x80000088") : ""
+  if (v != "" && bit(v, 2) && txr > 0) { emit("tx/underflow", 1); if (wok(ddsdbg "direct_reg_access")) wr(ddsdbg "direct_reg_access", "0x80000088 " v) }
+  else emit("tx/underflow", 0)
+
+  rxr = 0
+  if (hrx && rxp > 0) { rxr = int((rxn - rxp) / 2); emit("rx/dma_transfer", num(rxr)) }
+  if (hrx) rxp = rxn
+  v = (rxr > 0) ? regread(adcdbg, "0x80000088") : ""
+  if (v != "" && bit(v, 2) && rxr > 0) { emit("rx/underflow", 1); if (wok(adcdbg "direct_reg_access")) wr(adcdbg "direct_reg_access", "0x80000088 " v) }
+  else emit("rx/underflow", 0)
+
+  # byte counters of the IQ interface and usb0 (fields 2 and 10 of their line)
+  hi = 0; hu = 0
+  while ((getline l < "/proc/net/dev") > 0) {
+    split(l, f, " ")
+    if (!hi && index(f[1], iqif ":") == 1) { hi = 1; irx = f[2]; itx = f[10] }
+    else if (!hu && index(f[1], "usb0:") == 1) { hu = 1; urx = f[2]; utx = f[10] }
+    if (hi && hu) break
+  }
+  close("/proc/net/dev")
+  if (hi) {
+    if (iinit) { emit("rx/rate", num(int((irx - irxp) / 2))); emit("tx/rate", num(int((itx - itxp) / 2))) }
+    irxp = irx; itxp = itx; iinit = 1
+  }
+  if (hu) {
+    if (uinit) { emit("usb/rx_rate", num(int((urx - urxp) / 2))); emit("usb/tx_rate", num(int((utx - utxp) / 2))) }
+    urxp = urx; utxp = utx; uinit = 1
+  }
+
+  # ADF4001 reference: one gpioget for every line (present, charge pump, lock,
+  # state, and the 16-bit frequency counter), on slow cycles
+  if (slow && refchip != "" && rmode != "") {
+    cmd = "gpioget " refchip " " refoffs " 2>/dev/null"
+    vals = ""; r = (cmd | getline vals); close(cmd)
+    if (r > 0 && split(vals, g, " ") == 21) {
+      emit("system/clkref/hw", "adf4001"); emit("system/clkref/mode", rmode)
+      emit("system/clkref/present", g[1]); emit("system/clkref/lock", g[3]); emit("system/clkref/cp", g[2])
+      st = g[4] g[5]
+      emit("system/clkref/state", st == "00" ? "absent" : st == "10" ? "acquire" : st == "01" ? "locked" : st == "11" ? "recheck" : "unknown")
+      cnt = 0; w = 1
+      for (j = 6; j <= 21; j++) { cnt += g[j] * w; w *= 2 }
+      emit("system/clkref/count", cnt)
+      if (g[1] == 1) { emit("system/clkref/source", "10mhz"); emit("system/clkref/frequency", refnom) }
+      else { emit("system/clkref/source", "none"); emit("system/clkref/frequency", "n/a") }
+      emit("system/clkref/correction", "n/a")
+    } else {
+      # lines unreadable: what u-boot says, no lock detect
+      emit("system/clkref/source", rsrc)
+      emit("system/clkref/lock", rsrc == "external" ? 0 : 1)
+      emit("system/clkref/frequency", "n/a"); emit("system/clkref/correction", "n/a")
+    }
+  }
+
+  if (nt % hb_ticks == hb_ticks - 1) for (t in last) out(t, last[t])
+  fflush(); ob = 0
+}
+AWKEOF
+
+# ticks go to the sampler on fd 7; its stdout is the mqtt_pubd FIFO. If it ever
+# dies (it should not), the main loop starts it again.
+start_sampler () {
+  exec 7> >(exec awk -v cfg="$SAMPLER_CFG" -v mainpid=$$ -v folder="$folder" -v xadc="$_xadc" \
+    -v dbgdir="$debug_folder" -v dbg="$_dbg" -v adcdbg="$_adcdbg" -v ddsdbg="$_ddsdbg" \
+    -v iqif="eth0" -v serial="$_ser" -v hb_ticks="$RESEND_TICKS" -v slow_ticks="$SLOW_TICKS" \
+    -v refchip="$_refchip" -v refoffs="$_refoffs" -v refnom="${REFCLK_NOMINAL_HZ:-10000000}" "$SAMPLER_AWK" >&4)
+  SAMPLER_PID=$!
+}
+trap : PIPE
+start_sampler
+
+# a pipe nothing ever writes to: "read -t 2" on it is the 2 s sleep without a fork
+IDLE_FIFO=/tmp/api_controller.idle
+rm -f "$IDLE_FIFO"; mkfifo "$IDLE_FIFO"; exec 9<>"$IDLE_FIFO"; rm -f "$IDLE_FIFO"
 
 # ============================================================
 #  MAIN LOOP
@@ -1326,17 +1392,40 @@ GPS_TICK=0
 
 # Subscribe to commands — reconnects automatically on broker disconnect
 (
+  exec 7>&- 9>&-    # not ours: the sampler must see EOF when the main loop is gone
   while true; do
     /usr/bin/mosquitto_sub -v -i "tezuka_sub" -t "cmd/#" 2>/dev/null \
       | while read -r incoming_topic incoming_payload; do
           parse_cmd "$incoming_topic" "$incoming_payload"
+          : > "$FLUSH_FLAG"
         done
     sleep 2
   done
 ) &
 
-# Poll dynamic data every 2 seconds
+# Every 2 s: tell the sampler to sample, and look at the slow values every
+# SLOW_TICKS cycles. A command (flag file), or a write of the u-boot environment
+# (env_dirty marker), brings that forward to the next cycle.
+_n=0; _slow=0; _respawn=0
 while true; do
-  dump_data
-  sleep 2
+  _full=0
+  if [ ! -d "/proc/$SAMPLER_PID" ] && [ $(( _n - _respawn )) -ge 5 ]; then
+    start_sampler; _respawn=$_n
+  fi
+  if [ -e "$FLUSH_FLAG" ]; then
+    rm -f "$FLUSH_FLAG"
+    echo flush >&7
+    CACHE=(); _full=1
+  fi
+  if [ $(( _n % SLOW_TICKS )) -eq 0 ] || [ "$_full" = 1 ] || [ -e "$FWENV_DIRTY" ]; then
+    [ "$_n" -eq 0 ] && _full=1
+    dump_slow "$_full" $(( _slow % NET_TICKS == 0 ? 1 : 0 ))
+    _slow=$(( _slow + 1 ))
+  fi
+  echo tick >&7
+  _n=$(( _n + 1 ))
+  if [ $(( _n % RESEND_TICKS )) -eq 0 ]; then
+    for _k in "${!CACHE[@]}"; do mqtt_publish "$_k" "${CACHE[$_k]}"; done
+  fi
+  read -r -t 2 -u 9 _ || true
 done
