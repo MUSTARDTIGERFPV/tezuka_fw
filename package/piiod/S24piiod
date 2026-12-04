@@ -1,0 +1,43 @@
+#!/bin/sh
+# piiod serves the libiio 0.x network protocol on 30431 and fast IQ streams on
+# 30433, in place of iiod's network side. Off by default. Enable with
+#   fw_setenv iiod_impl piiod
+# and reboot: S23udc then starts stock iiod for USB only, on 30430 and without
+# DNS-SD, and this script advertises _iio._tcp on 30431 for piiod.
+# https://github.com/MUSTARDTIGERFPV/pluto-iiod
+
+IIOD_IMPL=$(fw_printenv -n iiod_impl 2> /dev/null || echo stock | tr -cd '[a-z]')
+SERVICE=/etc/avahi/services/piiod.service
+
+start() {
+	[ "$IIOD_IMPL" = "piiod" ] || exit 0
+	mkdir -p /etc/avahi/services
+	cat > $SERVICE <<'X'
+<?xml version="1.0" standalone='no'?>
+<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+<service-group>
+  <name replace-wildcards="yes">iiod on %h</name>
+  <service><type>_iio._tcp</type><port>30431</port></service>
+</service-group>
+X
+	chmod 644 $SERVICE
+	pidof avahi-daemon > /dev/null && avahi-daemon -r 2> /dev/null
+	printf "Starting piiod: "
+	# core 1 like iiod; piiod drops RT priority for its RX threads itself
+	start-stop-daemon -S -b -q -m -p /var/run/piiod.pid -x /usr/bin/taskset -- -c 1 /usr/sbin/piiod -p 30431 -f 30433
+	[ $? = 0 ] && echo "OK" || echo "FAIL"
+}
+
+stop() {
+	printf "Stopping piiod: "
+	start-stop-daemon -K -q -p /var/run/piiod.pid
+	rm -f $SERVICE
+	echo "OK"
+}
+
+case "$1" in
+	start) start ;;
+	stop) stop ;;
+	restart|reload) stop; start ;;
+	*) echo "Usage: $0 {start|stop|restart}"; exit 1 ;;
+esac
