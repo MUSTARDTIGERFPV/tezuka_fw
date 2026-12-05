@@ -14,7 +14,9 @@
  *
  * Library: one directory per image under LIBDIR (default /boot/plmods), each with a `manifest` of key=value words:
  *   name=lte kind=profile modules=maia,dvb,lte file=lte.bit.bin
- * The boot bitstream is always item "stock". The protocol is in README.md.
+ * A `kind=shell` image is a full bitstream with a reconfigurable slot; `kind=module` items are partial bitstreams for
+ * one shell's slot, loaded with fpga_manager flags=1 while everything else keeps running. The boot bitstream is
+ * always item "stock". The manifest keys and the protocol are in README.md.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -23,11 +25,14 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -49,11 +54,27 @@
 #define FPGA "/sys/class/fpga_manager/fpga0"
 #define PLAT "/sys/bus/platform/drivers"
 
+enum { K_PROFILE, K_SHELL, K_MODULE };
+
 struct item {
 	char name[NAMELEN];
 	char file[256];
-	char mods[MAXMOD][NAMELEN];
+	char mods[MAXMOD][NAMELEN]; /* shell: the static part's modules; module: what it puts in the slot */
 	int nmod;
+	int kind;
+	/* shell */
+	unsigned long slot_ctrl, slot_magic; /* CTRL register (bit 0 decouple, bit 1 slot reset), magic at CTRL+4 */
+	char slot_init[NAMELEN];	      /* module in the slot right after the full bitstream is loaded */
+	char blank[NAMELEN];		      /* module to fall back to when a partial load fails */
+	/* module */
+	char shell[NAMELEN];
+	unsigned long id_reg, id_val;
+	int has_id;
+};
+
+/* what a swap leads to: a full bitstream (-1 = keep the running one), then a module in its slot (-1 = none) */
+struct target {
+	int full, mod;
 };
 
 struct client {
@@ -81,7 +102,7 @@ struct lease {
 /* the one swap in progress: waiting for revoked leases, then swapping */
 struct job {
 	int active;
-	int item;
+	struct target t;
 	int cli; /* requester to grant to, -1 for an admin load */
 	char mod[NAMELEN];
 	int rev;
@@ -90,7 +111,7 @@ struct job {
 };
 
 static struct item items[MAXITEMS];
-static int nitems, cur = -1;
+static int nitems, cur = -1, slot = -1; /* slot: module item in the running shell's slot, -1 none/unknown */
 static struct client cl[MAXCLI];
 static struct lease ls[MAXLEASE];
 static struct job job;
@@ -100,7 +121,8 @@ static int dry_run, foreground;
 static const char *libdir = "/boot/plmods", *stock_file, *stock_mods = "maia,dvb", *sock_path = PLMGR_SOCK;
 static int tcp_port = PLMGR_PORT;
 static char phy[300]; /* ad9361-phy sysfs dir */
-static unsigned swaps, swap_fail, tune_fail;
+static unsigned swaps, swap_fail, tune_fail, partials, partial_fail;
+static unsigned last_partial_ms;
 static char last_err[160];
 
 /* ---------------------------------------------------------------- utilities */
@@ -244,6 +266,27 @@ static int find_item(const char *name)
 	return -1;
 }
 
+static int is_shell(int i) { return i >= 0 && items[i].kind == K_SHELL; }
+
+/* the module that is in a shell's slot right after its full bitstream loads */
+static int init_module(int shell) { return is_shell(shell) ? find_item(items[shell].slot_init) : -1; }
+
+/* "lte", or "shell/module" when a shell is running */
+static const char *desc(int full, int mod)
+{
+	static char b[2][2 * NAMELEN + 2];
+	static int k;
+	k ^= 1;
+	snprintf(b[k], sizeof b[k], "%s%s%s", full >= 0 ? items[full].name : "unknown", is_shell(full) ? "/" : "",
+		 is_shell(full) ? (mod >= 0 ? items[mod].name : "?") : "");
+	return b[k];
+}
+
+static int covers_now(const char *mod)
+{
+	return item_has(cur, mod) || (is_shell(cur) && item_has(slot, mod));
+}
+
 static void load_manifest(const char *dir)
 {
 	char p[300], buf[2048], *save, *t, *c;
@@ -266,11 +309,35 @@ static void load_manifest(const char *dir)
 			set_mods(&it, eq + 1);
 		else if (!strcmp(t, "file"))
 			snprintf(it.file, sizeof it.file, "%s/%s/%s", libdir, dir, eq + 1);
-		else if (!strcmp(t, "kind") && strcmp(eq + 1, "profile"))
-			return logm(LOG_WARNING, "%s: kind=%s not supported by this version, skipped", dir, eq + 1);
+		else if (!strcmp(t, "kind")) {
+			if (!strcmp(eq + 1, "profile"))
+				it.kind = K_PROFILE;
+			else if (!strcmp(eq + 1, "shell"))
+				it.kind = K_SHELL;
+			else if (!strcmp(eq + 1, "module"))
+				it.kind = K_MODULE;
+			else
+				return logm(LOG_WARNING, "%s: kind=%s not supported, skipped", dir, eq + 1);
+		} else if (!strcmp(t, "shell") && name_ok(eq + 1))
+			snprintf(it.shell, NAMELEN, "%s", eq + 1);
+		else if (!strcmp(t, "slot_module") && name_ok(eq + 1))
+			snprintf(it.slot_init, NAMELEN, "%s", eq + 1);
+		else if (!strcmp(t, "blank") && name_ok(eq + 1))
+			snprintf(it.blank, NAMELEN, "%s", eq + 1);
+		else if (!strcmp(t, "slot_ctrl"))
+			it.slot_ctrl = strtoul(eq + 1, NULL, 0);
+		else if (!strcmp(t, "slot_magic"))
+			it.slot_magic = strtoul(eq + 1, NULL, 0);
+		else if (!strcmp(t, "id_reg"))
+			it.id_reg = strtoul(eq + 1, NULL, 0);
+		else if (!strcmp(t, "id"))
+			it.id_val = strtoul(eq + 1, NULL, 0), it.has_id = 1;
 	}
-	if (!name_ok(it.name) || !it.file[0] || !it.nmod || access(it.file, R_OK) || find_item(it.name) >= 0 ||
-	    nitems >= MAXITEMS)
+	/* a module may provide nothing (the blank one); a shell needs its CTRL register, a module its shell */
+	int bad = !name_ok(it.name) || !it.file[0] || access(it.file, R_OK) || find_item(it.name) >= 0 ||
+		  nitems >= MAXITEMS || (it.kind != K_MODULE && !it.nmod) || (it.kind == K_SHELL && !it.slot_ctrl) ||
+		  (it.kind == K_MODULE && !it.shell[0]) || (it.has_id && !it.id_reg);
+	if (bad)
 		return logm(LOG_WARNING, "%s: bad or duplicate manifest, skipped", dir);
 	items[nitems++] = it;
 }
@@ -311,7 +378,13 @@ static void load_library(void)
 		char m[256] = "";
 		for (int k = 0; k < items[i].nmod; k++)
 			snprintf(m + strlen(m), sizeof m - strlen(m), "%s%s", k ? "," : "", items[i].mods[k]);
-		logm(LOG_INFO, "library: %s modules=%s file=%s", items[i].name, m, items[i].file);
+		static const char *kinds[] = {"profile", "shell", "module"};
+		logm(LOG_INFO, "library: %s %s modules=%s file=%s", kinds[items[i].kind], items[i].name, m, items[i].file);
+	}
+	for (int i = 0; i < nitems; i++) {
+		int s = find_item(items[i].shell);
+		if (items[i].kind == K_MODULE && !is_shell(s))
+			logm(LOG_WARNING, "module %s: shell %s is not in the library", items[i].name, items[i].shell);
 	}
 }
 
@@ -320,9 +393,15 @@ static void load_library(void)
 static void detect_current(void)
 {
 	char b[256], *base;
+	slot = -1;
 	if (!rd(STATE_FILE, b, sizeof b)) {
+		char *sl = strchr(b, '/');
+		if (sl)
+			*sl++ = 0;
 		cur = find_item(b);
-		logm(LOG_INFO, "running image (state file): %s", cur >= 0 ? items[cur].name : "unknown");
+		if (is_shell(cur) && sl)
+			slot = find_item(sl);
+		logm(LOG_INFO, "running image (state file): %s", desc(cur, slot));
 		return;
 	}
 	sh_line("dmesg | sed -n 's/.*fpga_manager fpga0: writing \\([^ ]*\\) to .*/\\1/p' | tail -1", b, sizeof b);
@@ -333,8 +412,9 @@ static void detect_current(void)
 	}
 	cur = -1;
 	for (int i = 0; i < nitems; i++)
-		if ((base = strrchr(items[i].file, '/')) && !strcmp(base + 1, b))
+		if (items[i].kind != K_MODULE && (base = strrchr(items[i].file, '/')) && !strcmp(base + 1, b))
 			cur = i;
+	slot = init_module(cur); /* a guess: a partial load after it would have left a state file */
 	logm(LOG_INFO, "running image: %s (dmesg says %s was written last)", cur >= 0 ? items[cur].name : "unknown",
 	     b);
 }
@@ -357,14 +437,6 @@ static void cli_send(int c, const char *fmt, ...)
 		logm(LOG_WARNING, "client %s: short send", cl[c].name);
 }
 
-static int nleases(void)
-{
-	int n = 0;
-	for (int i = 0; i < MAXLEASE; i++)
-		n += ls[i].id != 0;
-	return n;
-}
-
 static void drop_lease(int i, const char *why)
 {
 	logm(LOG_INFO, "lease %d (%s, %s) %s", ls[i].id, cl[ls[i].cli].name, ls[i].mod, why);
@@ -377,7 +449,7 @@ static int new_lease(int c, const char *mod, int rev)
 		if (!ls[i].id) {
 			ls[i] = (struct lease){.id = next_lease++, .cli = c, .rev = rev};
 			snprintf(ls[i].mod, NAMELEN, "%s", mod);
-			logm(LOG_INFO, "lease %d granted: %s holds %s on %s%s", ls[i].id, cl[c].name, mod, items[cur].name,
+			logm(LOG_INFO, "lease %d granted: %s holds %s on %s%s", ls[i].id, cl[c].name, mod, desc(cur, slot),
 			     rev ? " (revocable)" : "");
 			return ls[i].id;
 		}
@@ -388,7 +460,7 @@ static void grant(int c, const char *mod, int rev)
 {
 	int id = new_lease(c, mod, rev);
 	if (id)
-		cli_send(c, "{\"ok\":true,\"lease\":%d,\"module\":\"%s\",\"image\":\"%s\"}", id, mod, items[cur].name);
+		cli_send(c, "{\"ok\":true,\"lease\":%d,\"module\":\"%s\",\"image\":\"%s\"}", id, mod, desc(cur, slot));
 	else
 		cli_send(c, "{\"ok\":false,\"error\":\"too many leases\"}");
 }
@@ -402,45 +474,79 @@ static void holders(char *out, size_t n, int only_unrevocable)
 				 ls[i].mod);
 }
 
-/* smallest library image containing mod; ties go to the one that also keeps the current holders' modules */
-static int pick_item(const char *mod)
+/* does the configuration t lead to (full image, then slot module) have mod */
+static int target_has(struct target t, const char *mod)
 {
-	int best = -1, best_keep = -1;
+	int full = t.full >= 0 ? t.full : cur;
+	int m = t.mod >= 0 ? t.mod : (t.full >= 0 ? init_module(t.full) : slot);
+	return item_has(full, mod) || (is_shell(full) && item_has(m, mod));
+}
+
+static void consider(struct target t, struct target *best, int *best_score)
+{
+	/* a partial load into the running shell beats any full swap; then keep the most current holders; then fewer
+	 * modules in total (the smallest image that does the job) */
+	int keep = 0, size = (t.full >= 0 ? items[t.full].nmod : 0) + (t.mod >= 0 ? items[t.mod].nmod : 0);
+	for (int l = 0; l < MAXLEASE; l++)
+		keep += ls[l].id && target_has(t, ls[l].mod);
+	int score = (t.full < 0) * 100000 + keep * 100 - size;
+	if (best->full == -2 || score > *best_score)
+		*best = t, *best_score = score;
+}
+
+/* how to get mod into the PL; best.full == -2 means no library item has it */
+static struct target pick(const char *mod)
+{
+	struct target best = {-2, -1};
+	int score = 0;
 	for (int i = 0; i < nitems; i++) {
-		if (!item_has(i, mod))
-			continue;
-		int keep = 0;
-		for (int l = 0; l < MAXLEASE; l++)
-			keep += ls[l].id && item_has(i, ls[l].mod);
-		if (best < 0 || keep > best_keep || (keep == best_keep && items[i].nmod < items[best].nmod))
-			best = i, best_keep = keep;
+		if (items[i].kind == K_MODULE) {
+			int s = find_item(items[i].shell);
+			if (item_has(i, mod) && is_shell(s))
+				consider((struct target){s == cur ? -1 : s, i}, &best, &score);
+		} else if (item_has(i, mod) || item_has(init_module(i), mod)) {
+			consider((struct target){i, -1}, &best, &score);
+		}
 	}
 	return best;
+}
+
+static const char *target_name(struct target t)
+{
+	return t.full >= 0 ? desc(t.full, t.mod >= 0 ? t.mod : init_module(t.full)) : desc(cur, t.mod);
 }
 
 static int unleased_users(char *out, size_t n, int skip_iiod, int skip_clients);
 
 /* Returns -1 (err filled) when something outside any lease holds the PL: then nobody is revoked for nothing. */
-static int start_job(int item, int c, const char *mod, int rev, int force, char *err, size_t en)
+/* Is lease i affected by the swap to t? A full swap reloads the whole PL, so every holder has to let go, even of
+ * modules the new image also has. A partial load only touches the slot: holders of the static part stay. */
+static int affected(int i, struct target t)
+{
+	return t.full >= 0 || !item_has(cur, ls[i].mod);
+}
+
+/* Returns -1 (err filled) when something outside any lease holds the PL: then nobody is revoked for nothing. */
+static int start_job(struct target t, int c, const char *mod, int rev, int force, char *err, size_t en)
 {
 	char users[512];
-	if (!dry_run && !force && unleased_users(users, sizeof users, 1, 1)) {
+	int n = 0;
+	if (t.full >= 0 && !dry_run && !force && unleased_users(users, sizeof users, 1, 1)) {
 		snprintf(err, en, "busy: unleased PL users %s", users);
 		return -1;
 	}
-	job = (struct job){.active = 1, .item = item, .cli = c, .rev = rev, .force = force,
-			   .deadline = now_ms() + REVOKE_MS};
+	job = (struct job){.active = 1, .t = t, .cli = c, .rev = rev, .force = force, .deadline = now_ms() + REVOKE_MS};
 	snprintf(job.mod, NAMELEN, "%s", mod);
-	/* a full swap reloads the whole PL, so every holder has to let go, even of modules the new image also has */
 	for (int i = 0; i < MAXLEASE; i++)
-		if (ls[i].id && !ls[i].revoked) {
+		if (ls[i].id && !ls[i].revoked && affected(i, t)) {
 			ls[i].revoked = 1;
+			n++;
 			cli_send(ls[i].cli, "{\"event\":\"revoke\",\"lease\":%d,\"module\":\"%s\",\"deadline_ms\":%d,"
 					    "\"for\":\"%s\"}",
-				 ls[i].id, ls[i].mod, REVOKE_MS, items[item].name);
+				 ls[i].id, ls[i].mod, REVOKE_MS, target_name(t));
 		}
-	logm(LOG_INFO, "swap to %s requested by %s; %d lease(s) revoked", items[item].name, c >= 0 ? cl[c].name : "admin",
-	     nleases());
+	logm(LOG_INFO, "%s to %s requested by %s; %d lease(s) revoked", t.full >= 0 ? "swap" : "partial load",
+	     target_name(t), c >= 0 ? cl[c].name : "admin", n);
 	return 0;
 }
 
@@ -451,21 +557,29 @@ static int start_job(int item, int c, const char *mod, int rev, int force, char 
 static int try_acquire(int c, const char *mod, int rev, int wait, int queued)
 {
 	char h[256], err[600] = "";
-	if (item_has(cur, mod) && !job.active) {
+	if (covers_now(mod) && !job.active) {
 		grant(c, mod, rev);
 		return 1;
 	}
-	int it = pick_item(mod);
-	if (it < 0) {
+	struct target t = pick(mod);
+	if (t.full == -2) {
 		cli_send(c, "{\"ok\":false,\"error\":\"no image has module %s\"}", mod);
 		return -1;
 	}
-	if (job.active || (queued && rev && nleases())) {
+	int touched = 0;
+	for (int i = 0; i < MAXLEASE; i++)
+		touched += ls[i].id && affected(i, t);
+	if (job.active || (queued && rev && touched)) {
 		/* busy for now */
 	} else {
-		holders(h, sizeof h, 1);
+		/* only the holders the swap would touch count: a partial load leaves the static part's holders alone */
+		h[0] = 0;
+		for (int i = 0; i < MAXLEASE; i++)
+			if (ls[i].id && !ls[i].rev && affected(i, t))
+				snprintf(h + strlen(h), sizeof h - strlen(h), "%s%s:%s", h[0] ? "," : "", cl[ls[i].cli].name,
+					 ls[i].mod);
 		if (!h[0]) {
-			if (!start_job(it, c, mod, rev, 0, err, sizeof err))
+			if (!start_job(t, c, mod, rev, 0, err, sizeof err))
 				return 0; /* answered when the swap is done */
 			if (!wait) {
 				cli_send(c, "{\"ok\":false,\"error\":\"%s\"}", err);
@@ -658,7 +772,7 @@ static int copy_file(const char *src, const char *dst)
 
 /* The copy in /lib/firmware keeps the library file's name: the kernel logs it, and that is how a plmgrd started
  * without its state file tells what is loaded. */
-static int fpga_load(const char *file)
+static int fpga_load(const char *file, int partial)
 {
 	char st[64], fw[300];
 	const char *base = strrchr(file, '/') ? strrchr(file, '/') + 1 : file;
@@ -668,11 +782,13 @@ static int fpga_load(const char *file)
 	mkdir("/lib/firmware", 0755);
 	if (copy_file(file, fw))
 		return logm(LOG_ERR, "copy %s failed: %s", file, strerror(errno)), -1;
-	wr(FPGA "/flags", "0");
+	wr(FPGA "/flags", partial ? "1" : "0"); /* bit 0: partial reconfiguration */
 	int r = wr(FPGA "/firmware", base);
+	if (partial)
+		wr(FPGA "/flags", "0");
 	unlink(fw);
 	rd(FPGA "/state", st, sizeof st);
-	logm(r ? LOG_ERR : LOG_INFO, "fpga_manager: wrote %s, state %s", file, st);
+	logm(r ? LOG_ERR : LOG_INFO, "fpga_manager: wrote %s%s, state %s", file, partial ? " (partial)" : "", st);
 	return !r && !strcmp(st, "operating") ? 0 : -1;
 }
 
@@ -707,7 +823,8 @@ static int swap_to(int it, int force, char *err, size_t en)
 	logm(LOG_INFO, "swap: %s -> %s (%s)", cur >= 0 ? items[cur].name : "unknown", items[it].name, items[it].file);
 	if (dry_run) {
 		cur = it;
-		write_state(items[it].name);
+		slot = init_module(it);
+		write_state(desc(cur, slot));
 		return 0;
 	}
 	if (access(items[it].file, R_OK))
@@ -753,10 +870,10 @@ static int swap_to(int it, int force, char *err, size_t en)
 			devs[i].unbound = !wr(p, devs[i].dev);
 		}
 	}
-	loaded = fpga_load(items[it].file) ? -1 : it;
+	loaded = fpga_load(items[it].file, 0) ? -1 : it;
 	if (loaded < 0 && it != 0) {
 		logm(LOG_ERR, "load of %s failed, falling back to stock", items[it].name);
-		loaded = fpga_load(items[0].file) ? -1 : 0;
+		loaded = fpga_load(items[0].file, 0) ? -1 : 0;
 	}
 	for (int i = nd - 1; i >= 0; i--)
 		if (devs[i].unbound) {
@@ -772,7 +889,8 @@ static int swap_to(int it, int force, char *err, size_t en)
 		logm(LOG_WARNING, "AD9361 interface tune FAILED %d time(s) after the rebind", atoi(b));
 	}
 	cur = loaded;
-	write_state(loaded >= 0 ? items[loaded].name : "unknown");
+	slot = init_module(loaded);
+	write_state(loaded >= 0 ? desc(cur, slot) : "unknown");
 	if (loaded == it)
 		rc = 0;
 	else
@@ -799,6 +917,104 @@ restore_rate:
 	return rc;
 }
 
+/* ---------------------------------------------------------------- the slot (partial reconfiguration) */
+
+/* /dev/mem access to the shell's registers. A wrong guess about what is loaded must not kill the daemon: an access
+ * nothing decodes is a bus error (SIGBUS), so it is caught and turned into an error. */
+static sigjmp_buf bus_jmp;
+static volatile sig_atomic_t bus_armed;
+static void on_bus(int s)
+{
+	if (bus_armed)
+		siglongjmp(bus_jmp, 1);
+	signal(s, SIG_DFL);
+	raise(s);
+}
+
+static int devmem(unsigned long addr, uint32_t *val, int write)
+{
+	long pg = sysconf(_SC_PAGESIZE);
+	unsigned long base = addr & ~(unsigned long)(pg - 1);
+	int fd = open("/dev/mem", O_RDWR | O_SYNC | O_CLOEXEC), rc = -1;
+	if (fd < 0)
+		return -1;
+	void *m = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_SHARED, fd, base);
+	close(fd);
+	if (m == MAP_FAILED)
+		return -1;
+	volatile uint32_t *r = (volatile uint32_t *)((char *)m + (addr - base));
+	if (!sigsetjmp(bus_jmp, 1)) {
+		bus_armed = 1;
+		if (write)
+			*r = *val;
+		else
+			*val = *r;
+		rc = 0;
+	} else {
+		logm(LOG_ERR, "bus error at 0x%08lx", addr);
+	}
+	bus_armed = 0;
+	munmap(m, pg);
+	return rc;
+}
+
+static int reg_wr(unsigned long a, uint32_t v) { return devmem(a, &v, 1); }
+
+/*
+ * Load module m into the running shell's slot: decouple and hold the slot in reset, write the partial bitstream
+ * (fpga_manager flags=1), release reset and decouple, check the module's ID. Drivers, iiod and the static part's
+ * users are not touched. Measured on the R2 with the DFX spike: 20-55 ms in all, during a 30.72 MS/s RX stream.
+ */
+static int partial_load(int m, char *err, size_t en)
+{
+	struct item *M = &items[m], *S = &items[cur >= 0 ? cur : 0];
+	uint32_t v = 0;
+	if (!is_shell(cur) || strcmp(M->shell, S->name))
+		return snprintf(err, en, "%s is for shell %s, running %s", M->name, M->shell, desc(cur, slot)), -1;
+	logm(LOG_INFO, "partial: %s -> %s (%s)", desc(cur, slot), desc(cur, m), M->file);
+	if (dry_run) {
+		slot = m;
+		write_state(desc(cur, slot));
+		return 0;
+	}
+	if (access(M->file, R_OK))
+		return snprintf(err, en, "cannot read %s", M->file), -1;
+	if (S->slot_magic && (devmem(S->slot_ctrl + 4, &v, 0) || v != S->slot_magic))
+		return snprintf(err, en, "shell %s not answering (magic 0x%08x)", S->name, v), -1;
+	if (!phy[0])
+		find_phy();
+	park_tx(); /* a module may drive the DAC; it starts with TX parked, the holder un-parks */
+	long long t0 = now_ms();
+	reg_wr(S->slot_ctrl, 3); /* decouple + slot reset; error mode 0: cut accesses read 0, not a bus error */
+	slot = -1;
+	write_state(desc(cur, slot));
+	int r = fpga_load(M->file, 1);
+	reg_wr(S->slot_ctrl, 1); /* out of reset while still fenced off */
+	reg_wr(S->slot_ctrl, 0);
+	last_partial_ms = (unsigned)(now_ms() - t0);
+	if (!r && M->has_id && (devmem(M->id_reg, &v, 0) || v != M->id_val)) {
+		snprintf(err, en, "%s loaded but its ID reads 0x%08x, expected 0x%08lx", M->name, v, M->id_val);
+		r = -1;
+	} else if (r) {
+		snprintf(err, en, "partial load of %s failed", M->name);
+	}
+	if (r) {
+		reg_wr(S->slot_ctrl, 3); /* fence it off */
+		int b = find_item(S->blank);
+		if (b >= 0 && b != m && !fpga_load(items[b].file, 1)) {
+			reg_wr(S->slot_ctrl, 1);
+			reg_wr(S->slot_ctrl, 0);
+			slot = b;
+		}
+		write_state(desc(cur, slot));
+		return -1;
+	}
+	slot = m;
+	write_state(desc(cur, slot));
+	logm(LOG_INFO, "partial: %s in the slot after %u ms", M->name, last_partial_ms);
+	return 0;
+}
+
 static void job_step(void)
 {
 	char err[300] = "";
@@ -814,26 +1030,36 @@ static void job_step(void)
 			cli_send(ls[i].cli, "{\"event\":\"lost\",\"lease\":%d}", ls[i].id);
 			drop_lease(i, "expired (not released before the swap)");
 		}
-	swaps++;
-	int r = swap_to(job.item, job.force, err, sizeof err);
+	int r = 0;
+	if (job.t.full >= 0) {
+		swaps++;
+		r = swap_to(job.t.full, job.force, err, sizeof err);
+		if (r)
+			swap_fail++;
+	}
+	if (!r && job.t.mod >= 0 && job.t.mod != slot) {
+		partials++;
+		r = partial_load(job.t.mod, err, sizeof err);
+		if (r)
+			partial_fail++;
+	}
 	for (char *s = err; *s; s++) /* free text that goes into JSON strings */
 		if (*s == '"' || *s == '\\')
 			*s = '\'';
 	if (r) {
-		swap_fail++;
 		snprintf(last_err, sizeof last_err, "%s", err);
-		logm(LOG_ERR, "swap to %s failed: %s", items[job.item].name, err);
+		logm(LOG_ERR, "swap to %s failed: %s", target_name(job.t), err);
 	}
 	int c = job.cli;
 	job.active = 0;
 	if (c >= 0 && cl[c].fd >= 0) {
-		if (job.mod[0] && item_has(cur, job.mod))
+		if (job.mod[0] && covers_now(job.mod))
 			grant(c, job.mod, job.rev);
 		else if (job.mod[0])
 			cli_send(c, "{\"ok\":false,\"error\":\"%s\"}", err[0] ? err : "swap failed");
 		else
 			cli_send(c, r ? "{\"ok\":false,\"error\":\"%s\"}" : "{\"ok\":true,\"image\":\"%s\"}",
-				 r ? err : items[cur].name);
+				 r ? err : desc(cur, slot));
 	}
 	process_queue();
 }
@@ -852,10 +1078,10 @@ static void op_status(int c)
 			snprintf(q + strlen(q), sizeof q - strlen(q), "%s%s:%s", q[0] ? "," : "", cl[i].name, cl[i].wmod);
 	snprintf(b, sizeof b,
 		 "{\"ok\":true,\"image\":\"%s\",\"swapping\":%s,\"target\":\"%s\",\"leases\":\"%s\",\"queue\":\"%s\","
-		 "\"swaps\":%u,\"swap_failures\":%u,\"tune_failures\":%u,\"last_error\":\"%s\",\"dry_run\":%s}",
-		 cur >= 0 ? items[cur].name : "unknown", job.active ? "true" : "false",
-		 job.active ? items[job.item].name : "", h, q, swaps, swap_fail, tune_fail, last_err,
-		 dry_run ? "true" : "false");
+		 "\"swaps\":%u,\"swap_failures\":%u,\"tune_failures\":%u,\"partials\":%u,\"partial_failures\":%u,"
+		 "\"last_partial_ms\":%u,\"last_error\":\"%s\",\"dry_run\":%s}",
+		 desc(cur, slot), job.active ? "true" : "false", job.active ? target_name(job.t) : "", h, q, swaps,
+		 swap_fail, tune_fail, partials, partial_fail, last_partial_ms, last_err, dry_run ? "true" : "false");
 	cli_send(c, "%s", b);
 }
 
@@ -863,11 +1089,12 @@ static void op_list(int c)
 {
 	char b[1000] = "";
 	for (int i = 0; i < nitems; i++) {
-		snprintf(b + strlen(b), sizeof b - strlen(b), "%s%s=", i ? ";" : "", items[i].name);
+		snprintf(b + strlen(b), sizeof b - strlen(b), "%s%s%s%s=", i ? ";" : "", items[i].kind == K_MODULE ? items[i].shell : "",
+			 items[i].kind == K_MODULE ? "/" : "", items[i].name);
 		for (int k = 0; k < items[i].nmod; k++)
 			snprintf(b + strlen(b), sizeof b - strlen(b), "%s%s", k ? "," : "", items[i].mods[k]);
 	}
-	cli_send(c, "{\"ok\":true,\"items\":\"%s\",\"current\":\"%s\"}", b, cur >= 0 ? items[cur].name : "unknown");
+	cli_send(c, "{\"ok\":true,\"items\":\"%s\",\"current\":\"%s\"}", b, desc(cur, slot));
 }
 
 static void handle_line(int c, const char *line)
@@ -907,14 +1134,25 @@ static void handle_line(int c, const char *line)
 		if (!j_str(line, "image", name, sizeof name) || find_item(name) < 0)
 			return cli_send(c, "{\"ok\":false,\"error\":\"no such image\"}");
 		int it = find_item(name), force = j_bool(line, "force", 0);
-		if (it == cur)
-			return cli_send(c, "{\"ok\":true,\"image\":\"%s\"}", name);
-		holders(h, sizeof h, 1);
+		struct target t = {it, -1};
+		if (items[it].kind == K_MODULE) { /* a module: into its shell's slot, loading the shell first if needed */
+			int s = find_item(items[it].shell);
+			if (!is_shell(s))
+				return cli_send(c, "{\"ok\":false,\"error\":\"shell %s not in the library\"}", items[it].shell);
+			t = (struct target){s == cur ? -1 : s, it};
+		}
+		if ((t.full < 0 && t.mod == slot) || (t.full == cur && t.mod < 0))
+			return cli_send(c, "{\"ok\":true,\"image\":\"%s\"}", desc(cur, slot));
+		h[0] = 0;
+		for (int i = 0; i < MAXLEASE; i++)
+			if (ls[i].id && !ls[i].rev && affected(i, t))
+				snprintf(h + strlen(h), sizeof h - strlen(h), "%s%s:%s", h[0] ? "," : "", cl[ls[i].cli].name,
+					 ls[i].mod);
 		if (job.active || (h[0] && !force))
 			return cli_send(c, "{\"ok\":false,\"error\":\"busy\",\"holders\":\"%s\"}",
 					job.active ? "swap in progress" : h);
 		char err[600];
-		if (start_job(it, c, "", 0, force, err, sizeof err))
+		if (start_job(t, c, "", 0, force, err, sizeof err))
 			return cli_send(c, "{\"ok\":false,\"error\":\"%s\"}", err);
 		job_step();
 	} else {
@@ -927,8 +1165,18 @@ static void handle_line(int c, const char *line)
 static int listen_unix(void)
 {
 	struct sockaddr_un a = {.sun_family = AF_UNIX};
-	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
 	snprintf(a.sun_path, sizeof a.sun_path, "%s", sock_path);
+	int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+	if (probe >= 0) {
+		int rc = connect(probe, (struct sockaddr *)&a, sizeof a);
+		int e = errno;
+		close(probe);
+		if (rc == 0 || e == EAGAIN || e == EINPROGRESS) {
+			logm(LOG_ERR, "unix socket %s: already active", sock_path);
+			exit(1);
+		}
+	}
+	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
 	unlink(sock_path);
 	mode_t old = umask(0077);
 	if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof a) || listen(fd, 8)) {
@@ -1020,6 +1268,7 @@ int main(int argc, char **argv)
 		}
 	openlog("plmgrd", LOG_PID, LOG_DAEMON);
 	signal(SIGPIPE, SIG_IGN);
+	signal(SIGBUS, on_bus);
 	signal(SIGTERM, on_sig);
 	signal(SIGINT, on_sig);
 	for (int c = 0; c < MAXCLI; c++)
@@ -1028,7 +1277,7 @@ int main(int argc, char **argv)
 		logm(LOG_WARNING, "ad9361-phy not found yet");
 	load_library();
 	detect_current();
-	int ufd = listen_unix(), tfd = tcp_port ? listen_tcp() : -1;
+	int tfd = tcp_port ? listen_tcp() : -1, ufd = listen_unix();
 	if (tcp_port)
 		logm(LOG_INFO, "listening on %s and tcp %d%s", sock_path, tcp_port, dry_run ? " (dry run: no PL changes)" : "");
 	else

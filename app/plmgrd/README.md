@@ -17,8 +17,22 @@ arguments go in `plmgrd_args`.
 name=lte kind=profile modules=maia,dvb,hdzero,lte file=lte_v2.bit.bin
 ```
 
-`file` is in `fpga_manager` format (`bootgen -process_bitstream bin`). Only `kind=profile` (a full bitstream) exists
-so far. The boot bitstream is always the item `stock`: the file `bitstream_image` names in `/boot/uEnv.txt` (else the
+`file` is in `fpga_manager` format (`bootgen -process_bitstream bin`). Three kinds:
+
+* `kind=profile`: a full bitstream; `modules` is everything in it.
+* `kind=shell`: a full bitstream with a reconfigurable slot. `modules` is the static part. Also
+  `slot_ctrl=0x7C490000` (CTRL register: bit 0 decouple, bit 1 slot reset), optional `slot_magic=0x534C4F54` (read at
+  CTRL+4 before every partial load), `slot_module=` (what is in the slot after the full load) and `blank=` (what to
+  fall back to when a partial load fails).
+* `kind=module`: a partial bitstream for one shell's slot: `shell=`, `modules` (what it provides, may be empty), and
+  optional `id_reg=`/`id=` (read after the load; a mismatch fences the slot off and loads `blank`).
+
+```
+name=spike kind=shell modules=maia,dvb file=spike.bit.bin slot_ctrl=0x7C490000 slot_magic=0x534C4F54 slot_module=dfx_a blank=dfx_blank
+name=dfx_b kind=module shell=spike modules=counter_b file=dfx_b.bit.bin id_reg=0x7C480000 id=0xB
+```
+
+The boot bitstream is always the item `stock`: the file `bitstream_image` names in `/boot/uEnv.txt` (else the
 flash env, else `system_top.bin`), with modules `maia,dvb` (`-M` changes that). `PROVENANCE` beside each blob says
 where it came from.
 
@@ -43,6 +57,10 @@ Rules:
 
 * **A full swap reloads the whole PL**, so it revokes every lease, including ones whose module the new image also
   has. Holders re-acquire afterwards, which is immediate when the new image covers them.
+* **A partial load only touches the slot**, so it revokes only leases on what the slot provides. A lease on the
+  shell's static part (maia-httpd's `maia`) is not touched, and no driver, iiod or piiod is touched either.
+* To get a module in, a partial load into the running shell beats any full swap. Otherwise plmgrd picks the
+  configuration (full image, or shell then module) that keeps the most current holders, then the smallest.
 * A swap only happens when every holder is **revocable**; otherwise the request is `busy`, or queues with
   `"wait":true`.
 * A **fresh** request may preempt revocable holders. A **queued** request preempts them only if it is not revocable
@@ -54,6 +72,12 @@ Rules:
 
 ## The swap
 
+A partial load: park TX, CTRL = decouple + reset, write the partial with `flags=1`, CTRL = decouple only (out of
+reset while fenced off), CTRL = 0, check the ID. 17-22 ms on the R2 with the DFX spike's RP-A partials (~500 KB),
+during a 30.72 MS/s RX stream that kept running.
+
+A full swap:
+
 1. Park TX (-89.75 dB, TX LO powered down). It stays parked afterwards; the client un-parks when it is ready.
 2. AD9361 FIR off and 30.72 MS/s, restored at the end. Rebinding the ADC driver runs the digital interface tune at
    25/40/61.44 MS/s; with the FIR decimating x4 two of those rates are refused, a nested tune runs inside the first,
@@ -63,13 +87,13 @@ Rules:
 4. Unbind maia UIO, DDS, ADC, both DMAs; write the bitstream; rebind. `ad9361-phy` stays bound (rebinding it powers
    the TX LO up). A failed load falls back to stock.
 
-What it loaded is kept in `/run/plmgrd.state`. Without it (plmgrd restarted, or a `pl_reload.sh` from before), the
+What it loaded is kept in `/run/plmgrd.state` (`image`, or `shell/module`). Without it (plmgrd restarted, or a `pl_reload.sh` from before), the
 last `fpga_manager ... writing X` line in `dmesg` names the file.
 
 ## plctl
 
 ```
-plctl status | list | load IMAGE [-f] | stock [-f]
+plctl status | list | load IMAGE|MODULE [-f] | stock [-f]
 plctl hold MODULE [-r] [-w]                        hold until Ctrl-C or revoked
 plctl run -m MODULE [-r] [-w] [-1] [-n NAME] -- CMD [ARGS...]
 plctl -H pluto.local:5700 ...                      from a host
