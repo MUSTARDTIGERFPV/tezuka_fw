@@ -1,0 +1,2 @@
+# tezuka_slot module docsis (j83b_mod + us_capture), DAC GPIO bit 11
+name=slot_docsis kind=module shell=slot modules=docsis file=slot_docsis.bit.bin id_reg=0x7C480004 id=0xD0C51501

@@ -1,6 +1,0 @@
-lte_v2.bit.bin  sha256 f37d5548355d7ce6be7b8dc2ede7ab94f7a99d9ddfb65fbc600b97a1898d2a17  3026656 bytes
-source          MUSTARDTIGERFPV/maia-sdr branch lte @ 99ae01e (built from the same tree before its authors were
-                rewritten, local b96b61d), maia-hdl/projects/tezuka, PROJECT_NAME=plutoskyr2
-tool            Vivado 2023.2, Performance_ExplorePostRoutePhysOpt; bootgen -process_bitstream bin
-result          34,840 LUT (65.5%), 105.5/140 BRAM tiles, 154/220 DSP; WNS +0.100 ns after post-route phys-opt
-hardware        loaded and run on a PlutoSky R2 (srsRAN fronthaul soak, plutosky-lte README); swapped by plmgrd 2026-12-04

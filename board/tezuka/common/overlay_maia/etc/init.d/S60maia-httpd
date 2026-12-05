@@ -10,6 +10,13 @@ wait_for_iio() {
     return 1
 }
 
+plmgrd_enabled() {
+    v=$(fw_printenv -n plmgrd_enabled 2>/dev/null || echo 1)
+    v=$(printf '%s' "$v" | tr -cd '0-9')
+    [ -n "$v" ] || v=1
+    [ "$v" = "1" ] && [ -x /usr/bin/plctl ]
+}
+
 case "$1" in
     start)
         if grep -q dma_test_skip /proc/cmdline; then
@@ -25,7 +32,13 @@ case "$1" in
             exit 1
         fi
         cd /root || exit
-        start-stop-daemon -S -b -q -m -p /var/run/maia-httpd.pid -x /usr/bin/maia-httpd -- --listen 0.0.0.0:80 --ssl-cert /mnt/jffs2/maia-httpd.crt --ssl-key /mnt/jffs2/maia-httpd.key --ca-cert /mnt/jffs2/maia-sdr-ca.crt
+        if plmgrd_enabled; then
+            start-stop-daemon -S -b -q -m -p /var/run/maia-httpd.pid -x /usr/bin/plctl -- \
+                run -m maia -r -w -n maia-httpd -- \
+                /usr/bin/maia-httpd --listen 0.0.0.0:80 --ssl-cert /mnt/jffs2/maia-httpd.crt --ssl-key /mnt/jffs2/maia-httpd.key --ca-cert /mnt/jffs2/maia-sdr-ca.crt
+        else
+            start-stop-daemon -S -b -q -m -p /var/run/maia-httpd.pid -x /usr/bin/maia-httpd -- --listen 0.0.0.0:80 --ssl-cert /mnt/jffs2/maia-httpd.crt --ssl-key /mnt/jffs2/maia-httpd.key --ca-cert /mnt/jffs2/maia-sdr-ca.crt
+        fi
         cd - > /dev/null || exit
         ;;
     stop)

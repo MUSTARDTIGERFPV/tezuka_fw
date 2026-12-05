@@ -1,2 +1,0 @@
-# LTE fronthaul (plutosky-lte): stock tezuka + ofdm_mod (DAC GPIO bit 9) + lte_ul (bit 10)
-name=lte kind=profile modules=maia,dvb,hdzero,lte file=lte_v2.bit.bin
