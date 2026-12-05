@@ -1165,8 +1165,18 @@ static void handle_line(int c, const char *line)
 static int listen_unix(void)
 {
 	struct sockaddr_un a = {.sun_family = AF_UNIX};
-	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
 	snprintf(a.sun_path, sizeof a.sun_path, "%s", sock_path);
+	int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+	if (probe >= 0) {
+		int rc = connect(probe, (struct sockaddr *)&a, sizeof a);
+		int e = errno;
+		close(probe);
+		if (rc == 0 || e == EAGAIN || e == EINPROGRESS) {
+			logm(LOG_ERR, "unix socket %s: already active", sock_path);
+			exit(1);
+		}
+	}
+	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
 	unlink(sock_path);
 	mode_t old = umask(0077);
 	if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof a) || listen(fd, 8)) {
@@ -1267,7 +1277,7 @@ int main(int argc, char **argv)
 		logm(LOG_WARNING, "ad9361-phy not found yet");
 	load_library();
 	detect_current();
-	int ufd = listen_unix(), tfd = tcp_port ? listen_tcp() : -1;
+	int tfd = tcp_port ? listen_tcp() : -1, ufd = listen_unix();
 	if (tcp_port)
 		logm(LOG_INFO, "listening on %s and tcp %d%s", sock_path, tcp_port, dry_run ? " (dry run: no PL changes)" : "");
 	else
