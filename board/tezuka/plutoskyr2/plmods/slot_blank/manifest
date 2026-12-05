@@ -1,0 +1,2 @@
+# tezuka_slot module blank: the slot ID reads 0
+name=slot_blank kind=module shell=slot file=slot_blank.bit.bin id_reg=0x7C490010 id=0x0

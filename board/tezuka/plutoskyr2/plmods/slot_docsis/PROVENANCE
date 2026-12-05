@@ -1,0 +1,5 @@
+repo: MUSTARDTIGERFPV/maia-sdr
+branch: tezuka-slot (2484840)
+project: maia-hdl/projects/tezuka_slot (RP-B, Vivado 2023.2)
+source: slot_out/rpb/top_docsis_pblock_slot_partial.bit.bin
+sha256: 73e67b35fb428dd284a5b9177febb82f2a93867e81d002d7f15287c9217ff90f

@@ -1,0 +1,2 @@
+# tezuka_slot module lte (ofdm_mod + lte_ul), DAC GPIO bits 9/10
+name=slot_lte kind=module shell=slot modules=lte,hdzero file=slot_lte.bit.bin id_reg=0x7C480004 id=0x4C544501

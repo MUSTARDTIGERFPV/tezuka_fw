@@ -1,0 +1,2 @@
+# tezuka_slot shell (static + blank in the slot), MUSTARDTIGERFPV/maia-sdr tezuka-slot
+name=slot kind=shell modules=sdr file=slot_shell.bit.bin slot_ctrl=0x7C490000 slot_magic=0x534C4F54 slot_module=slot_blank blank=slot_blank

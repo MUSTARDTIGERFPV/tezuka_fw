@@ -1,7 +1,0 @@
-docsis_v1.bit.bin  sha256 3e5de139e4ca7145a9cc4e191374cea5c598aca8137904c52881edca959a623f  2891392 bytes
-source             MUSTARDTIGERFPV/maia-sdr branch docsis @ 70090b6 (local 2c68180 before the author rewrite)
-tool               Vivado 2023.2; bootgen -process_bitstream bin
-result             41,085 LUT (77.2%), 121/140 BRAM tiles, 168/220 DSP; WNS +0.100 ns, WHS +0.022 ns
-hardware           loads and swaps under plmgrd (2026-12-04), fpga_manager state operating. Not exercised beyond
-                   that: the ID register (cf-ad9361-lpc 0xB8) read 0x0 instead of 0xD0C51501, and nothing has
-                   been transmitted with it
