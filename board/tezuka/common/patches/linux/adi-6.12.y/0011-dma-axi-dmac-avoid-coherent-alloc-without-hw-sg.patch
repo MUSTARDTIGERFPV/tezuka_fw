@@ -1,0 +1,55 @@
+From: Tezuka firmware
+Subject: [PATCH] dma: axi-dmac: avoid dma_alloc_coherent and workqueue free when hw_sg is disabled
+
+When hw_sg is false, the hardware never reads descriptor structs via DMA.
+Allocating a 4 KiB GFP_ATOMIC coherent page per transfer exhausts the 256 KiB
+ARM atomic DMA pool under high block rates (~3000/s) whenever kworker is delayed.
+Use kcalloc/kfree directly when !chan->hw_sg.
+---
+--- a/drivers/dma/dma-axi-dmac.c
++++ b/drivers/dma/dma-axi-dmac.c
+@@ -541,8 +541,11 @@
+ 	struct axi_dmac_hw_desc *hw = desc->sg[0].hw;
+ 	dma_addr_t hw_phys = desc->sg[0].hw_phys;
+ 
+-	dma_free_coherent(dev, PAGE_ALIGN(desc->num_sgs * sizeof(*hw)),
+-			  hw, hw_phys);
++	if (desc->chan->hw_sg)
++		dma_free_coherent(dev, PAGE_ALIGN(desc->num_sgs * sizeof(*hw)),
++				  hw, hw_phys);
++	else
++		kfree(hw);
+ 	kfree(desc);
+ }
+ 
+@@ -570,8 +573,13 @@
+ 	desc->num_sgs = num_sgs;
+ 	desc->chan = chan;
+ 
+-	hws = dma_alloc_coherent(dev, PAGE_ALIGN(num_sgs * sizeof(*hws)),
+-				&hw_phys, GFP_ATOMIC);
++	if (chan->hw_sg) {
++		hws = dma_alloc_coherent(dev, PAGE_ALIGN(num_sgs * sizeof(*hws)),
++					 &hw_phys, GFP_ATOMIC);
++	} else {
++		hws = kcalloc(num_sgs, sizeof(*hws), GFP_NOWAIT);
++		hw_phys = 0;
++	}
+ 	if (!hws) {
+ 		kfree(desc);
+ 		return NULL;
+@@ -859,8 +867,12 @@
+ {
+ 	struct axi_dmac_desc *desc = to_axi_dmac_desc(vdesc);
+ 
+-	/* vunmap() must be performed outside of interrupt context */
+-	schedule_work(&desc->sched_work);
++	if (desc->chan->hw_sg) {
++		/* vunmap() must be performed outside of interrupt context */
++		schedule_work(&desc->sched_work);
++	} else {
++		axi_dmac_free_desc(desc);
++	}
+ }
+ 
+ static bool axi_dmac_regmap_rdwr(struct device *dev, unsigned int reg)
