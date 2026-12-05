@@ -1,0 +1,35 @@
+From: Tezuka firmware
+Subject: [PATCH] iio: buffer-dma: return legacy mmap block on submit failure
+
+Avoid permanently stranding legacy mmap blocks in ACTIVE state if dmaengine
+submit fails transiently.
+---
+--- a/drivers/iio/buffer/industrialio-buffer-dma.c
++++ b/drivers/iio/buffer/industrialio-buffer-dma.c
+@@ -577,19 +577,14 @@
+ #ifndef CONFIG_IIO_DMA_BUF_MMAP_LEGACY
+ 		if (!block->fileio)
+ 			iio_buffer_signal_dmabuf_done(block->fence, ret);
+-#endif
+-
+-		/*
+-		 * This is a bit of a problem and there is not much we can do
+-		 * other then wait for the buffer to be disabled and re-enabled
+-		 * and try again. But it should not really happen unless we run
+-		 * out of memory or something similar.
+-		 *
+-		 * TODO: Implement support in the IIO core to allow buffers to
+-		 * notify consumers that something went wrong and the buffer
+-		 * should be disabled.
+-		 */
+ 		iio_buffer_block_put(block);
++#else
++		/* Return the block to userspace with bytes_used=0 rather than
++		 * permanently stranding it in ACTIVE limbo on transient submit errors. */
++		pr_warn_ratelimited("iio_dma_buffer: submit failed (%d), completing empty block\n", ret);
++		block->block.bytes_used = 0;
++		iio_dma_buffer_block_done(block);
++#endif
+ 	}
+ }
+ 
