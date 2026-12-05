@@ -6,7 +6,7 @@
 case "$1" in
  start)
 	printf "Starting watchdog: "
-	watchdog -t 5 -T 10 /dev/watchdog
+	nice -n -15 watchdog -t 5 -T 30 /dev/watchdog
 	[ $? = 0 ] && echo "OK" || echo "FAIL"
 	;;
   stop)
