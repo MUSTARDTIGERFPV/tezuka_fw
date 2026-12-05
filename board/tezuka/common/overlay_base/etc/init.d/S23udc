@@ -216,6 +216,12 @@ if [ "$AUDIO_MODE" = "on" ]
 
 	echo "" > $GADGET/UDC
 	start-stop-daemon -K -q -p /var/run/iiod.pid 2>/dev/null
+	if [ -f /var/run/iiod.pid ]; then
+		IIOD_PID=$(cat /var/run/iiod.pid)
+		sleep 0.2
+		kill -0 "$IIOD_PID" 2>/dev/null && kill -9 "$IIOD_PID" 2>/dev/null
+		rm -f /var/run/iiod.pid
+	fi
 
 	rm $GADGET/configs/c.1/$USB_NET_FUNCTION
 	rm $GADGET/configs/c.1/mass_storage.0
