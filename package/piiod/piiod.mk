@@ -4,7 +4,7 @@
 #
 ################################################################################
 
-PIIOD_VERSION = 087f190489061b754868e57f5ca7c395c39a9904
+PIIOD_VERSION = 6a4419521c520a86a1b32913a0b12515c592b902
 PIIOD_SITE = https://github.com/MUSTARDTIGERFPV/pluto-iiod/archive
 PIIOD_SOURCE = $(PIIOD_VERSION).tar.gz
 PIIOD_LICENSE = GPL-2.0-only
