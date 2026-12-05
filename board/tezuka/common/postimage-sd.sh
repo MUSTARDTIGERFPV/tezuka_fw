@@ -71,6 +71,13 @@ for xsa in "$BOARD_DIR/bitstream/"*.xsa; do
     rm -f "$BIN_DIR/$NAME.bif" "$BIN_DIR/$NAME.bit" "$BIN_DIR/$NAME.bit.bin"
 done
 
+# plmgrd's library (package/plmgrd): prebuilt PL images, one directory each with a manifest. On the SD card's FAT
+# partition, mounted at /boot at runtime, so plmgrd finds them in /boot/plmods. Inert unless plmgrd is enabled.
+if [ -d "$BOARD_DIR/plmods" ]; then
+    rm -rf "$SDIMGDIR/plmods"
+    cp -r "$BOARD_DIR/plmods" "$SDIMGDIR/plmods"
+fi
+
 # uboot does not decompress the ramdisk — kernel handles it
 mkimage -A arm -T ramdisk -C none -d "$BIN_DIR/rootfs.cpio.xz" "$SDIMGDIR/uramdisk.image.xz"
 mkimage -A arm -O linux -T kernel -C lzma -a 0x8000 -e 0x8000 \

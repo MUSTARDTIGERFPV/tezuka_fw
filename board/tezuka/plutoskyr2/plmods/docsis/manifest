@@ -1,0 +1,2 @@
+# PlutoSky CMTS (plutosky-cmts): the lte image + j83b_mod / us_capture (DAC GPIO bit 11)
+name=docsis kind=profile modules=maia,dvb,hdzero,lte,docsis file=docsis_v1.bit.bin
